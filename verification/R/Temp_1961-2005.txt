@@ -1,0 +1,169 @@
+
+HOMOGEN() APPLICATION OUTPUT  (From R's contributed package 'climatol' 4.3-2a)
+
+=========== Homogenization of Temp, 1961-2005. (Mon Dec 29 20:55:14 2025)
+
+ Parameters: varcli=Temp, anyi=1961, anyf=2005, test=snht, nref=10 10 4, std=NA, swa=NA, ndec=1, niqd=4 6 1, dz.max=0.01, dz.min=-0.01, cumc=NA, wd=0 0 100, inht=30, sts=5, tol=0.02, maxdif=0.05, maxite=999, force=FALSE, wz=0.001, mindat=NA, onlyQC=FALSE, annual=mean, ini=NA, na.strings=NA, vmin=NA, vmax=NA, hc.method=ward.D2, nclust=300, cutlev=NA, grdcol=#666666, mapcol=#666666, expl=FALSE, metad=FALSE, sufbrk=m, tinc=NA, tz=utc, rlemin=NA, rlemax=NA, cex=1.1, uni=NA, raway=2, graphics=TRUE, verb=TRUE, logf=TRUE, snht1=NA, snht2=NA, gp=NA
+
+Data matrix: 540 data x 5 stations 
+
+ Warning: 1 big outliers deleted before homogenization: 
+
+1 st01 : -99.9 
+
+
+
+ Warning: excessive long runs of identical values deleted in series: 
+[1] "st04"
+
+-------------------------------------------
+Stations in the 2 clusters :
+
+$`1`
+[1] 1 3 5
+
+$`2`
+[1] 2 4
+
+---------------------------------------------
+Computing inter-station distances ...  1  2  3  4
+
+
+========== STAGE 1 (SNHT on overlapping temporal windows) ===========
+
+
+ Calculation of missing data with outlier removal 
+(Suggested data replacements are provisional) 
+  Station(rank) Date: Observed -> Suggested (Anomaly, in std. devs.) 
+st01(1) 1996-04-01: 16.5 -> 13.3 (6.47)
+st02(2) 1992-10-01: 16.3 -> 20.2 (-5.33)
+
+ Performing shift analysis on the 5 series... 
+
+ st05(5) breaks at 1994-07-01 (46.6)
+ st01(1) breaks at 1994-06-01 (45.7)
+
+ Update number of series: 5 + 2 = 7 
+
+ Calculation of missing data with outlier removal 
+(Suggested data replacements are provisional) 
+  Station(rank) Date: Observed -> Suggested (Anomaly, in std. devs.) 
+(No detected outliers) 
+
+ Performing shift analysis on the 7 series... 
+Series that could break but had only one reference: 
+[1] "st03"
+
+
+========== STAGE 2 (SNHT on the whole series) =======================
+
+
+ Calculation of missing data with outlier removal 
+(Suggested data replacements are provisional) 
+  Station(rank) Date: Observed -> Suggested (Anomaly, in std. devs.) 
+(No detected outliers) 
+
+ Performing shift analysis on the 7 series... 
+
+ st03(3) breaks at 1973-12-01 (110.4)
+
+ Update number of series: 7 + 1 = 8 
+
+ Calculation of missing data with outlier removal 
+(Suggested data replacements are provisional) 
+  Station(rank) Date: Observed -> Suggested (Anomaly, in std. devs.) 
+(No detected outliers) 
+
+ Performing shift analysis on the 8 series... 
+
+ st03(3) breaks at 1988-06-01 (44.5)
+
+ Update number of series: 8 + 1 = 9 
+
+ Calculation of missing data with outlier removal 
+(Suggested data replacements are provisional) 
+  Station(rank) Date: Observed -> Suggested (Anomaly, in std. devs.) 
+(No detected outliers) 
+
+ Performing shift analysis on the 9 series... 
+
+
+========== STAGE 3 (Final calculation of all missing data) ==========
+
+Computing inter-station weights... (done) 
+
+
+ Calculation of missing data with outlier removal 
+(Suggested data replacements are provisional) 
+
+ The following lines will have one of these formats: 
+  Station(rank) Date: Observed -> Suggested (Anomaly, in std. devs.) 
+  Iteration Max_data_difference (Station_code) 
+2 0.12 (st04)
+3 0.106 (st04)
+4 0.094 (st04)
+5 0.083 (st04)
+6 0.074 (st04)
+7 0.066 (st04)
+8 0.058 (st04)
+9 0.052 (st04)
+10 0.046 (st04)
+Prescribed convergence reached 
+
+Last series readjustment (please, be patient...) 
+
+======== End of the homogenization process, after 1.75 secs 
+
+----------- Final calculations :
+
+ SNHT: Standard normal homogeneity test (on anomaly series) 
+   Min. 1st Qu.  Median    Mean 3rd Qu.    Max. 
+  1.900   5.600   6.700   8.589   7.900  20.100 
+
+ RMSE: Root mean squared error of the estimated data 
+   Min. 1st Qu.  Median    Mean 3rd Qu.    Max. 
+ 0.3058  0.4260  0.4429  0.5150  0.6343  0.7513 
+
+ POD: Percentage of original data 
+   Min. 1st Qu.  Median    Mean 3rd Qu.    Max. 
+      3      25      28      32      39      68 
+
+  SNHT RMSE POD Code   Name       
+1 16.8 0.31 25  st01   Station 1  
+2  7.9 0.65 68  st02   Station 2  
+3  6.7 0.44 39  st03   Station 3  
+4  5.6 0.63 21  st04   Station 4  
+5  5.9 0.41 25  st05   Station 5  
+6 20.1 0.59 47  st05-2 Station 5-2
+7  1.9 0.75  3  st01-2 Station 1-2
+8  7.4 0.43 28  st03-2 Station 3-2
+9  5.0 0.43 32  st03-3 Station 3-3
+
+Frequency distribution tails of residual anomalies and SNHT 
+
+Left tail of standardized anomalies: 
+0.1% 0.2% 0.5%   1%   2%   5%  10% 
+-3.6 -3.5 -3.2 -2.7 -2.2 -1.7 -1.1 
+Right tail of standardized anomalies: 
+  90%   95%   98%   99% 99.5% 99.8% 99.9% 
+  1.2   1.6   2.3   2.8   3.2   3.7   4.0 
+Right tail of SNHT on windows of 120 terms with up to 4 references:
+  90%   95%   98%   99% 99.5% 99.8% 99.9% 
+ 17.8  18.9  19.5  19.8  19.9  19.9  20.0 
+Right tail of SNHT with up to 4 references:
+  90%   95%   98%   99% 99.5% 99.8% 99.9% 
+ 17.5  18.8  19.6  19.8  20.0  20.0  20.1 
+
+----------- Generated output files: -------------------------
+
+Temp_1961-2005.txt : Text output of the whole process
+Temp_1961-2005_out.csv : List of corrected outliers
+Temp_1961-2005_brk.csv : List of corrected breaks
+Temp_1961-2005.pdf : Diagnostic graphics
+Temp_1961-2005.rda : Homogenization results. Postprocess with (examples):
+   dahstat('Temp',1961,2005) # averages 
+   dahstat('Temp',1961,2005,stat='tnd') #OLS trends and p-values
+   dahstat('Temp',1961,2005,stat='series') #homogenized series
+   dahgrid('Temp',1961,2005,grid=YOURGRID) #homogenized grids
+   ... (See other options in the package documentation)
+

@@ -1,0 +1,27 @@
+# Python bytecode and Numba cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.nbc
+*.nbi
+.pytest_cache/
+
+# Packaging and environments
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+
+# Local workspace tools, specs, upstream R mirror, and private/large data
+.agents/
+AGENTS.md
+odd/
+Rclimatol/
+climatol4.5-es.pdf
+verification/python/
+verification/R/.RData
+verification/R/.Rhistory
+verification/R/aux0.Rdat

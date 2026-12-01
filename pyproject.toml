@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyclimatol"
+version = "4.5.0"
+description = "Multithreaded Python implementation of Climatol (v4.5-0) for climate series quality control, homogenization, and missing data infilling with exact numerical parity to R climatol"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Ing. Kevin David Condori", email = "ingkevindavid@gmail.com" },
+]
+maintainers = [
+    { name = "Ing. Kevin David Condori", email = "ingkevindavid@gmail.com" },
+]
+keywords = [
+    "climatology",
+    "homogenization",
+    "climatol",
+    "meteorology",
+    "hydrology",
+    "snht",
+    "quality-control",
+    "numba",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+    "Topic :: Scientific/Engineering :: Hydrology",
+]
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scipy>=1.10",
+    "matplotlib>=3.7",
+    "numba>=0.58",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.urls]
+Homepage = "https://github.com/IngKevinDavid/PyClimatol"
+Repository = "https://github.com/IngKevinDavid/PyClimatol"
+Issues = "https://github.com/IngKevinDavid/PyClimatol/issues"
+"Original R Package" = "https://climatol.eu"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pyclimatol*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
