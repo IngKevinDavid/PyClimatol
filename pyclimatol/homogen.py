@@ -831,30 +831,101 @@ def homogen(
                 log("No break-points in the metadata file.")
             else:
                 x_dates_str = [format_date(dt, tinc=tinc, tz=tz) for dt in x_vec]
+                date_to_idx = {d: idx for idx, d in enumerate(x_dates_str)}
+                ne_orig = dat.shape[1]
+                cur_codes = est_c['Code'].astype(str).tolist()
+                code_to_col: Dict[str, int] = {}
+                for idx_c, code_str in enumerate(cur_codes):
+                    if code_str not in code_to_col:
+                        code_to_col[code_str] = idx_c
+
+                pending_cols: List[np.ndarray] = []
+                pending_orig_idx: List[int] = []
+                pending_new_codes: List[str] = []
+                pending_new_names: List[str] = []
+                pending_dat_m: List[float] = []
+                pending_dat_s: List[float] = []
+
                 for kb in range(len(brk_df)):
                     b_code = str(brk_df.iloc[kb, 0])
                     b_date = str(brk_df.iloc[kb, 1]).strip()
-                    matches_i = np.where(est_c['Code'].astype(str).to_numpy() == b_code)[0]
-                    if matches_i.size == 0:
+                    i_idx = code_to_col.get(b_code)
+                    if i_idx is None:
                         log(f"\nCode {b_code} not found in station list; break skipped")
                         continue
-                    i_idx = int(matches_i[0])
-                    if b_date in x_dates_str:
-                        kp = x_dates_str.index(b_date) + 1
+
+                    if b_date in date_to_idx:
+                        kp = date_to_idx[b_date] + 1
                     else:
                         b_ts = pd.Timestamp(b_date)
                         gt = np.where(x_vec > b_ts)[0]
                         kp = int(gt[0] + 1) if gt.size > 0 else 1
-                    log(f"\n{est_c.iloc[i_idx]['Code']}({i_idx + 1}) breaks at {format_date(x_vec[kp - 1], tinc, tz)}")
+
+                    b_date_fmt = x_dates_str[kp - 1]
+                    log(f"\n{cur_codes[i_idx]}({i_idx + 1}) breaks at {b_date_fmt}")
                     if kp > 1 and nm > 0:
-                        yr_b = int(format_date(x_vec[kp - 1], tinc, tz)[:4])
+                        yr_b = int(b_date_fmt[:4])
                         if 0 <= (yr_b - anyi) < na:
                             nsy[yr_b - anyi] += 1
-                    dat, est_c, iest, nsp, dat_m, dat_s, nn_new = split_series(
-                        dat, est_c, est_i, iest, nsp, kp, i_idx, dat_m, dat_s, nd, mindat, std,
-                        check_zero_mean=False, verb=verb, log_fn=log
-                    )
-                    nn_meta += nn_new
+
+                    # Batched split_series(..., check_zero_mean=False) avoiding N matrix reallocations
+                    col_view = dat[:, i_idx] if i_idx < ne_orig else pending_cols[i_idx - ne_orig]
+                    kp_idx = kp - 1
+                    nd1 = int(np.sum(~np.isnan(col_view[:kp_idx])))
+                    nd2 = int(np.sum(~np.isnan(col_view[kp_idx:])))
+                    if nd1 < mindat:
+                        col_view[:kp_idx] = np.nan
+                        log(f" Fragment with less than {mindat} data DELETED")
+                    elif nd2 < mindat:
+                        col_view[kp_idx:] = np.nan
+                        log(f" Fragment with less than {mindat} data DELETED")
+                    else:
+                        orig_1based = iest[i_idx]
+                        orig_0based = orig_1based - 1
+                        iest.append(orig_1based)
+                        nsp[orig_0based] += 1
+
+                        new_col = np.full(nd, np.nan, dtype=np.float64)
+                        new_col[:kp_idx] = col_view[:kp_idx]
+                        col_view[:kp_idx] = np.nan
+                        pending_cols.append(new_col)
+
+                        suffix = f"-{1 + nsp[orig_0based]}"
+                        orig_row = est_i.iloc[orig_0based]
+                        new_code = f"{orig_row['Code']}{suffix}"
+                        new_name = f"{orig_row['Name']}{suffix}"
+                        new_col_idx = ne_orig + len(pending_cols) - 1
+                        cur_codes.append(new_code)
+                        if new_code not in code_to_col:
+                            code_to_col[new_code] = new_col_idx
+
+                        pending_orig_idx.append(orig_0based)
+                        pending_new_codes.append(new_code)
+                        pending_new_names.append(new_name)
+                        src_m = dat_m[i_idx] if i_idx < ne_orig else pending_dat_m[i_idx - ne_orig]
+                        pending_dat_m.append(float(src_m))
+                        if std == 3 and dat_s is not None:
+                            src_s = dat_s[i_idx] if i_idx < ne_orig else pending_dat_s[i_idx - ne_orig]
+                            pending_dat_s.append(float(src_s))
+                        nn_meta += 1
+
+                if pending_cols:
+                    new_dat = np.empty((nd, ne_orig + len(pending_cols)), dtype=np.float64, order='F')
+                    new_dat[:, :ne_orig] = dat
+                    for k_p, col_p in enumerate(pending_cols):
+                        new_dat[:, ne_orig + k_p] = col_p
+                    dat = new_dat
+                    pending_cols.clear()
+
+                    ext_est = est_i.iloc[pending_orig_idx].copy()
+                    ext_est['Code'] = pending_new_codes
+                    ext_est['Name'] = pending_new_names
+                    est_c = pd.concat([est_c, ext_est], ignore_index=True)
+
+                    dat_m = np.concatenate([dat_m, np.asarray(pending_dat_m, dtype=np.float64)])
+                    if std == 3 and dat_s is not None:
+                        dat_s = np.concatenate([dat_s, np.asarray(pending_dat_s, dtype=np.float64)])
+
                 ne = dat.shape[1]
                 log(f"\n Update number of series: {ne - nn_meta} + {nn_meta} = {ne}\n")
                 refhom = [str(c).startswith('*') for c in est_c['Code']]
@@ -1454,7 +1525,7 @@ def homogen(
 
         pkl_file = f"{fbas}.pkl"
         with open(pkl_file, 'wb') as fh:
-            pickle.dump(pkl_results, fh)
+            pickle.dump(pkl_results, fh, protocol=pickle.HIGHEST_PROTOCOL)
 
         results: Dict[str, Any] = dict(pkl_results)
         results['sanom'] = sanom
