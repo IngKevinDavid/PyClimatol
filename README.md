@@ -102,7 +102,7 @@ pyclimatol.dahstat("Temp", 1961, 2005, stat="series")
 
 | Función | Descripción | Referencia en R (`climatol 4.5-0`) |
 |---|---|---|
-| `homogen()` | Flujo completo: QC inicial, detección SNHT/CuCT en 3 etapas, división binaria, relleno iterativo y PDF diagnóstico | `homogen()` |
+| `homogen()` | Flujo completo: QC inicial, detección SNHT/CuCT en 3 etapas, división binaria, relleno iterativo y PDF diagnóstico con paridad exacta a R 4.5-0 (páginas `7×7 in`, curvas `min.d.`/`n.ref.` y mapa mundial embebido sin dependencias extra) | `homogen()` |
 | `dd2m()` | Agregación de series diarias/subdiarias a mensuales (`sum`, `mean`, `max`, `min`, `sd`) en paralelo | `dd2m()` |
 | `dahstat()` | Extracción de series homogeneizadas, banderas (`flags`), medias, medianas, cuantiles y tendencias OLS (`tnd`/`pval`) | `dahstat()` |
 | `read_dat()` | Lector de archivos `.dat` y `.est` con mapeo `mmap` y parseo paralelo | `dat2mat` / lectura interna |

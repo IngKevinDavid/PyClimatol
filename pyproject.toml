@@ -59,5 +59,8 @@ Issues = "https://github.com/IngKevinDavid/PyClimatol/issues"
 where = ["."]
 include = ["pyclimatol*"]
 
+[tool.setuptools.package-data]
+pyclimatol = ["data/*.npz"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

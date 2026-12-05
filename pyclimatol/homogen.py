@@ -763,6 +763,62 @@ def homogen(
 
         # 5. onlyQC exit path (R lines 1844-1873)
         if onlyQC:
+            if graphics:
+                from .graphics import generate_pdf
+                generate_pdf(
+                    fbas=fbas,
+                    dat_o=dat_o,
+                    dat_q=dat_q,
+                    dah=dat_q,
+                    dat=dat,
+                    sanom=np.empty((1, 1), dtype=np.float64),
+                    nrefs=np.empty((1, 1), dtype=np.float64),
+                    mindist=np.empty((1, 1), dtype=np.float64),
+                    rmse=np.empty(0, dtype=np.float64),
+                    snht_final=np.empty(0, dtype=np.float64),
+                    tVx_final=np.empty(0, dtype=np.float64),
+                    kpx_w_final=np.empty(0, dtype=np.int64),
+                    kpx_g_final=np.empty(0, dtype=np.int64),
+                    est_c=est_c,
+                    est_i=est_i,
+                    iest=iest,
+                    nsp=nsp,
+                    nsy=nsy,
+                    x=x_vec,
+                    nd=nd,
+                    na=na,
+                    nei=nei,
+                    ne=ne,
+                    nm=nm,
+                    std=std,
+                    ndec=ndec,
+                    varcli=varcli,
+                    anyi=anyi,
+                    anyf=anyf,
+                    inht=inht_list,
+                    inhtest=inhtest,
+                    annual=annual,
+                    uni=uni,
+                    qc_info=qc_info,
+                    corm=corm,
+                    est_d_clust=est_d_clust,
+                    hc_tree=hc_tree,
+                    cutlev=cutlev_used,
+                    ct=ct,
+                    splc=splc,
+                    swa=swa,
+                    wd=wd_list,
+                    nref=nref_list,
+                    metad=metad,
+                    cumc=cumc,
+                    nclust=nclust,
+                    grdcol=grdcol,
+                    mapcol=mapcol,
+                    cex=cex,
+                    only_qc=True,
+                    expl=expl,
+                    verb=verb,
+                )
             if deld > 0:
                 from .tools import outrename
                 fori = f"{varcli}-ori_{anyi}-{anyf}"
@@ -936,6 +992,7 @@ def homogen(
         breakpoints: List[Dict[str, Any]] = []
         split_plots: List[Dict[str, Any]] = []
         stage_hist_tvx: Dict[int, np.ndarray] = {}
+        stages_executed: List[Dict[str, Any]] = []
         wbrconv = False
 
         # Placeholders populated inside loop
@@ -978,6 +1035,13 @@ def homogen(
 
             aref = (ks == 3)
             nrefk = nref_list[ks - 1]
+            stages_executed.append({
+                'ks': ks,
+                'inh': float(inh),
+                'wd': float(wd_cur),
+                'nref': int(nrefk),
+                'draw_splits_summary': bool(ks == 2 or (ks < 3 and inh < 1.0)),
+            })
 
             while True:  # repeat until no series split (or once for stage 3)
                 ne = dat.shape[1]
@@ -1112,6 +1176,27 @@ def homogen(
                             for idx_row in range(len(est_c)):
                                 r = est_c.iloc[idx_row]
                                 fh.write(f'{r["X"]} {r["Y"]} {r["Z"]:g} "{r["Code"]}" "{r["Name"]}"\n')
+                        if graphics:
+                            from .graphics import generate_pdf
+                            generate_pdf(
+                                fbas=fbas, dat_o=dat_o, dat_q=dat_q, dah=dat_q, dat=dat,
+                                sanom=np.empty((1, 1), dtype=np.float64),
+                                nrefs=np.empty((1, 1), dtype=np.float64),
+                                mindist=np.empty((1, 1), dtype=np.float64),
+                                rmse=np.empty(0, dtype=np.float64),
+                                snht_final=np.empty(0, dtype=np.float64),
+                                tVx_final=np.empty(0, dtype=np.float64),
+                                kpx_w_final=np.empty(0, dtype=np.int64),
+                                kpx_g_final=np.empty(0, dtype=np.int64),
+                                est_c=est_c, est_i=est_i, iest=iest, nsp=nsp, nsy=nsy,
+                                x=x_vec, nd=nd, na=na, nei=nei, ne=ne, nm=nm, std=std, ndec=ndec,
+                                varcli=varcli, anyi=anyi, anyf=anyf, inht=inht_list, inhtest=inhtest,
+                                annual=annual, uni=uni, qc_info=qc_info, corm=corm,
+                                est_d_clust=est_d_clust, hc_tree=hc_tree, cutlev=cutlev_used,
+                                ct=ct, splc=splc, swa=swa, wd=wd_list, nref=nref_list,
+                                metad=metad, cumc=cumc, nclust=nclust, grdcol=grdcol,
+                                mapcol=mapcol, cex=cex, only_qc=True, expl=expl, verb=verb,
+                            )
                         return {'dat': dat, 'est_c': est_c}
 
                     # Anomalies and standardization (parallel over non-trusted active columns)
@@ -1407,6 +1492,7 @@ def homogen(
                     if graphics:
                         nr_col = nrefs[:, i_brk]
                         split_plots.append({
+                            'stage': ks,
                             'sanom': sanom[:, i_brk].copy(),
                             'nrefs': np.where(nr_col > 0, nr_col.astype(np.float64), np.nan),
                             'mindist': mindist[:, i_brk].copy(),
@@ -1707,10 +1793,21 @@ def homogen(
                 splc=splc,
                 split_plots=split_plots,
                 stage_hist_tvx=stage_hist_tvx,
+                stages_executed=stages_executed,
                 out_df=out_df,
                 outan=outan,
                 delout=delout,
                 breakpoints=breakpoints,
+                swa=swa,
+                wd=wd_list,
+                nref=nref_list,
+                metad=metad,
+                cumc=cumc,
+                nclust=nclust,
+                grdcol=grdcol,
+                mapcol=mapcol,
+                cex=cex,
+                only_qc=False,
                 expl=expl,
                 verb=verb,
             )

@@ -16,6 +16,42 @@ from ._kernels import dispatch_parallel, is_skewed_quantiles_kernel
 from .utils import format_date, r3, r_boxplot_outliers, r_rle
 
 
+def _r_boxplot_stats(col: np.ndarray, coef: float = 1.5) -> Optional[Dict[str, Any]]:
+    """
+    Compute R's exact grDevices::boxplot.stats(x, coef=1.5) using Tukey fivenum hinges.
+    Returns a Matplotlib ax.bxp-compatible stats dict (or None if all values are NaN).
+    """
+    v = col[np.isfinite(col)]
+    n = v.size
+    if n == 0:
+        return None
+    v = np.sort(v)
+    n4 = float((n + 3) // 2) / 2.0
+    d = (1.0, n4, (n + 1.0) / 2.0, n + 1.0 - n4, float(n))
+    five = []
+    for dk in d:
+        lo = int(np.floor(dk)) - 1
+        hi = int(np.ceil(dk)) - 1
+        five.append(0.5 * (float(v[lo]) + float(v[hi])))
+    q1, med, q3 = five[1], five[2], five[3]
+    iqr = q3 - q1
+    lo_lim = q1 - coef * iqr
+    hi_lim = q3 + coef * iqr
+    out_mask = (v < lo_lim) | (v > hi_lim)
+    inside = v[~out_mask]
+    whislo = float(inside[0]) if inside.size > 0 else q1
+    whishi = float(inside[-1]) if inside.size > 0 else q3
+    fliers = v[out_mask].copy()
+    return {
+        'med': med,
+        'q1': q1,
+        'q3': q3,
+        'whislo': whislo,
+        'whishi': whishi,
+        'fliers': fliers,
+    }
+
+
 def is_skewed(
     dat: np.ndarray,
     n_threads: int = 1,
@@ -190,6 +226,10 @@ def quality_control(
 
     bp_group: List[int] = []
     bp_out: List[float] = []
+    qc_box_data: Optional[List[Optional[Dict[str, Any]]]] = None
+    if graphics:
+        qc_box_data = [_r_boxplot_stats(dat_0[:, col], coef=1.5) for col in range(ne)]
+
     for local_idx, col in enumerate(active_cols):
         if col in ktrust:
             continue
@@ -247,8 +287,11 @@ def quality_control(
     sdif_group: List[int] = []
     sdif_out: List[float] = []
     spikes_info: List[Dict[str, Any]] = []
+    qc_box_sdif: Optional[List[Optional[Dict[str, Any]]]] = None
     if (graphics or not skewed) and dat_0.shape[1] > 0:
         daf = np.diff(np.diff(dat_0, axis=0), axis=0)
+        if graphics:
+            qc_box_sdif = [_r_boxplot_stats(daf[:, col], coef=1.5) for col in range(ne)]
         for local_idx, col in enumerate(active_cols):
             if col in ktrust:
                 continue
@@ -378,6 +421,8 @@ def quality_control(
         'out_rows': out_rows,
         'bp_data': {'group': bp_group, 'out': bp_out},
         'bp_sdif': {'group': sdif_group, 'out': sdif_out},
+        'qc_box_data': qc_box_data,
+        'qc_box_sdif': qc_box_sdif,
         'rlen': rlen,
         'rlenu': rlenu,
         'rlenx': rlenx,

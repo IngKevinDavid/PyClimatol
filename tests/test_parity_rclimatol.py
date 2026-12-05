@@ -623,3 +623,137 @@ homogen("Temp", 1961, 2005, graphics=FALSE, verb=FALSE)
         pd.testing.assert_frame_equal(r_on_py_ser, py_on_r_ser)
         pd.testing.assert_frame_equal(r_on_py_flg, py_on_r_flg)
         pd.testing.assert_frame_equal(r_on_py_me, py_on_r_me)
+
+
+def _classify_pdf_pages(pdf_path: Path):
+    """Return list of (width_pt, height_pt, section_tag) for every page in a Climatol PDF."""
+    pymupdf = pytest.importorskip("pymupdf")
+
+    def _tag(txt: str) -> str:
+        t = txt.replace("\u2212", "-")
+        if "CLIMATOL 4.5" in t:
+            return "Cover"
+        if "second differences" in t:
+            return "QC_SDif_Box"
+        if "run lengths" in t:
+            return "QC_RunLengths"
+        if "data availability" in t:
+            return "DataAvailability"
+        if "data in all stations" in t:
+            return "NumberOfData"
+        if "Histogram of all data" in t:
+            return "HistAllData"
+        if "Correlogram of" in t:
+            return "Correlogram"
+        if "Dendrogram of" in t:
+            return "Dendrogram"
+        if "station locations" in t:
+            return "StationMap"
+        if "Stage 1" in t and "Binary splits" in t:
+            return "Div_Stage1"
+        if "Stage 2" in t and "Binary splits" in t:
+            return "Div_Stage2"
+        if "Stage 3" in t and "Final anomalies" in t:
+            return "Div_Stage3"
+        if "Histogram of maximum" in t and "(Stage 1)" in t:
+            return "Hist_Stage1"
+        if "Histogram of maximum" in t and "(Stage 2)" in t:
+            return "Hist_Stage2"
+        if "Number of splits per station" in t:
+            return "SplitsPerStation"
+        if "Number of splits per year" in t:
+            return "SplitsPerYear"
+        if "Final graphics" in t and "Adjusted series" in t:
+            return "Div_Final"
+        if "Running annual" in t or "Correction terms" in t or "Correction factors" in t:
+            return "AdjustedAndCorr"
+        if "Histogram of maximum windowed" in t:
+            return "Hist_Windowed"
+        if "Histogram of maximum global" in t:
+            return "Hist_Global"
+        if "Histogram of standardized anomalies" in t:
+            return "Hist_StdAnom"
+        if "Station's quality/singularity" in t:
+            return "QualitySingularity"
+        if "Standardized anomalies (observed - computed)" in t:
+            assert "min.d." in t and "n.ref." in t, f"Missing min.d./n.ref. labels on anomaly page: {t[:120]}"
+            return "Anomalies"
+        if "Stations" in t and "data" in t:
+            return "QC_Raw_Box"
+        return f"UNKNOWN:{t[:60]}"
+
+    doc = pymupdf.open(pdf_path)
+    try:
+        out = []
+        for pg in doc:
+            out.append((round(pg.rect.width, 1), round(pg.rect.height, 1), _tag(pg.get_text("text"))))
+        return out
+    finally:
+        doc.close()
+
+
+def test_pdf_graphics_structural_and_page_parity_vs_r():
+    """
+    Verify exact PDF page count, 504x504 pt (7x7 in) geometry, exact section order,
+    Stage 1/2/3 dividers, min.d./n.ref. anomaly annotations, embedded world borders,
+    onlyQC PDF output, and metad=True PDF structure against live R climatol 4.5-0.
+    """
+    from pyclimatol._world_map import _load_world_borders
+    import warnings
+
+    lon, lat, starts, bbox = _load_world_borders()
+    assert bbox.shape[0] > 1000 and lon.size > 50000
+
+    with tempfile.TemporaryDirectory(prefix="pdf_r_") as d_r, \
+         tempfile.TemporaryDirectory(prefix="pdf_py_") as d_py, \
+         tempfile.TemporaryDirectory(prefix="pdf_qc_r_") as d_qcr, \
+         tempfile.TemporaryDirectory(prefix="pdf_qc_py_") as d_qcpy, \
+         tempfile.TemporaryDirectory(prefix="pdf_md_r_") as d_mdr, \
+         tempfile.TemporaryDirectory(prefix="pdf_md_py_") as d_mdpy:
+
+        for d in (d_r, d_py, d_qcr, d_qcpy, d_mdr, d_mdpy):
+            shutil.copy(_find_temp_input("Temp_1961-2005.dat"), d)
+            shutil.copy(_find_temp_input("Temp_1961-2005.est"), d)
+
+        # 1. Full 3-stage monthly homogenization with graphics=TRUE
+        import matplotlib.pyplot as plt
+
+        orig_titleweight = plt.rcParams["axes.titleweight"]
+        _run_r_script(Path(d_r), 'homogen("Temp", 1961, 2005, graphics=TRUE, verb=FALSE)')
+        with warnings.catch_warnings(record=True) as wrec:
+            warnings.simplefilter("always")
+            homogen("Temp", 1961, 2005, graphics=True, verb=False, logf=False, n_threads=2, working_dir=d_py)
+        legend_warns = [w for w in wrec if "No artists with labels found to put in legend" in str(w.message)]
+        assert not legend_warns, f"Unexpected legend warning: {legend_warns}"
+        assert plt.get_fignums() == [], "Leaked open matplotlib figures after generate_pdf()"
+        assert plt.rcParams["axes.titleweight"] == orig_titleweight, "Global rcParams mutated by generate_pdf()"
+
+        r_pages = _classify_pdf_pages(Path(d_r) / "Temp_1961-2005.pdf")
+        p_pages = _classify_pdf_pages(Path(d_py) / "Temp_1961-2005.pdf")
+        assert not any(t.startswith("UNKNOWN:") for _, _, t in p_pages), f"Unclassified pages: {p_pages}"
+        assert len(p_pages) == len(r_pages), f"Page count mismatch: py={len(p_pages)} vs R={len(r_pages)}"
+        assert [t for _, _, t in p_pages] == [t for _, _, t in r_pages]
+        for w, h, tag in p_pages:
+            assert (w, h) == (504.0, 504.0), f"Non-square page {w}x{h} on {tag}"
+
+        # 2. onlyQC=TRUE PDF parity
+        _run_r_script(Path(d_qcr), 'homogen("Temp", 1961, 2005, onlyQC=TRUE, graphics=TRUE, verb=FALSE)')
+        homogen("Temp", 1961, 2005, onlyQC=True, graphics=True, verb=False, logf=False, n_threads=2, working_dir=d_qcpy)
+        r_qc_pdf = Path(d_qcr) / "Temp-QC_1961-2005.pdf"
+        p_qc_pdf = Path(d_qcpy) / "Temp-QC_1961-2005.pdf"
+        assert r_qc_pdf.exists() and p_qc_pdf.exists()
+        assert _classify_pdf_pages(p_qc_pdf) == _classify_pdf_pages(r_qc_pdf)
+
+        # 3. metad=TRUE PDF parity (Stage 1/2 dividers, splits summary, windowed/global hists omitted)
+        shutil.copy(Path(d_r) / "Temp_1961-2005_brk.csv", Path(d_mdr) / "Temp_1961-2005_brk.csv")
+        shutil.copy(Path(d_py) / "Temp_1961-2005_brk.csv", Path(d_mdpy) / "Temp_1961-2005_brk.csv")
+        _run_r_script(Path(d_mdr), 'homogen("Temp", 1961, 2005, metad=TRUE, sufbrk="", graphics=TRUE, verb=FALSE)')
+        homogen("Temp", 1961, 2005, metad=True, sufbrk="", graphics=True, verb=False, logf=False, n_threads=2, working_dir=d_mdpy)
+        r_md_pages = _classify_pdf_pages(Path(d_mdr) / "Temp_1961-2005.pdf")
+        p_md_pages = _classify_pdf_pages(Path(d_mdpy) / "Temp_1961-2005.pdf")
+        assert p_md_pages == r_md_pages
+        md_tags = {t for _, _, t in p_md_pages}
+        assert "Div_Stage1" not in md_tags and "Div_Stage2" not in md_tags
+        assert "SplitsPerStation" not in md_tags and "SplitsPerYear" not in md_tags
+        assert "Hist_Windowed" not in md_tags and "Hist_Global" not in md_tags
+        assert "Div_Stage3" in md_tags and "Div_Final" in md_tags
