@@ -10,13 +10,19 @@
 
 ## Instalación rápida
 
-Instala `pyclimatol` directamente desde GitHub con `pip`:
+Instala `pyclimatol` directamente desde GitHub con `pip` (instala automáticamente todas sus dependencias: `numpy`, `pandas`, `scipy`, `matplotlib` y `numba`; no requiere R):
 
 ```bash
 pip install git+https://github.com/IngKevinDavid/PyClimatol.git
 ```
 
-Para fijar una versión etiquetada:
+Para actualizar una instalación previa a la última revisión de `main` sin reinstalar dependencias:
+
+```bash
+pip install --force-reinstall --no-deps git+https://github.com/IngKevinDavid/PyClimatol.git
+```
+
+Para fijar la etiqueta `v4.5.0`:
 
 ```bash
 pip install git+https://github.com/IngKevinDavid/PyClimatol.git@v4.5.0
@@ -114,12 +120,16 @@ pyclimatol.dahstat("Temp", 1961, 2005, stat="series")
 
 Todas las verificaciones numéricas se ejecutaron directamente frente a **R 4.6.1 + `climatol 4.5-0`** en redes reales de precipitación (`pr`) y temperatura máxima (`tmax`) para la ventana 2024–2025, incluyendo soporte exacto para el algoritmo de redondeo decimal `fround ("3d.C")` de R 4.0+.
 
-### Paridad numérica contra R `climatol 4.5-0` (subredes reales N = 350 estaciones)
+### Paridad numérica contra R `climatol 4.5-0`
 
-| Variable | Estaciones (obs + grilla) | Tiempo R | Tiempo `pyclimatol` (24h) | Aceleración | Diff máx. diaria | Flags idénticos | Quiebres / Outliers | Mensual (`-m`) exacta |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `pr` (`valm=1, std=2, vmin=0`) | 211 + 139 | 85.07 s | **1.359 s** | **62.6x** | **0.0 mm** | 154,241 / 154,241 (100 %) | 0 / 327 (idénticos) | **100.00 %** (0.0) |
-| `tmax` (`valm=2, std=3`) | 154 + 196 | 46.72 s | **0.507 s** | **92.1x** | **0.0 °C** | 112,574 / 112,574 (100 %) | 0 / 229 (idénticos) | **100.00 %** (0.0) |
+| Caso de validación | Periodo | Estaciones (obs + grilla) | Quiebres / Outliers | Series diarias exactas | Diff máx. | Flags exactos |
+|---|---|---:|---:|---:|---:|---:|
+| `pr` (subred real, `valm=1, std=2, vmin=0`) | 2024–2025 | 211 + 139 | 0 / 327 (100 %) | 154,241 / 154,241 (100 %) | **0.0 mm** | 100.00 % |
+| `tmax` (subred real, `valm=2, std=3`) | 2024–2025 | 154 + 196 | 0 / 229 (100 %) | 112,574 / 112,574 (100 %) | **0.0 °C** | 100.00 % |
+| `tmax` (red completa Bolivia, 8 hilos) | 1981–2025 | 293 + 1,385 | 621 / 621 quiebres | **4,815,748 / 4,815,748 (100 %)** | **0.0 °C** | **100.00 %** |
+| `tmin` (red completa Bolivia, 8 hilos) | 1981–2025 | 295 + 1,395 | 622 / 622 quiebres | **4,848,620 / 4,848,620 (100 %)** | **0.0 °C** | **100.00 %** |
+
+> En las pruebas de 2 años (`N = 350`), `pyclimatol` con 24 hilos fue **62.6x más rápido en `pr`** (`1.359 s` vs `85.07 s` en R) y **92.1x más rápido en `tmax`** (`0.507 s` vs `46.72 s` en R). En la red completa de 45 años (1981–2025, 8 hilos), completó `tmax` en `133.5 s` y `tmin` en `98.5 s` incluyendo acumulación compensada Knuth `TwoSum`, división en lote para `metad=True`, almacenamiento binario nativo `.rda` (`RDX3` gzip) y logs `.txt` equivalentes a R.
 
 ### Escalado multihilo (red completa Bolivia 2024–2025, determinista bit a bit) y memoria RAM
 

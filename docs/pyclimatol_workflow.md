@@ -34,15 +34,18 @@ El método se basa en:
 ```
 pyclimatol/
 ├── __init__.py          # Exportaciones públicas
-├── homogen.py           # Función principal (1272 líneas)
-├── dd2m.py              # Conversión diaria → mensual
-├── dahstat.py           # Extracción de estadísticas/series
+├── _kernels.py          # Kernels Numba (nogil=True), TwoSum y redondeo fround R
+├── homogen.py           # Función principal de homogeneización
+├── dd2m.py              # Conversión diaria → mensual en paralelo
+├── dahstat.py           # Extracción de estadísticas/series y banderas
 ├── tests.py             # Tests SNHT, CuCT, wtest
 ├── quality_control.py   # Control de calidad inicial
+├── tools.py             # datsubset, datrestore, outrename, QCthresholds
 ├── utils.py             # Funciones auxiliares
-├── graphics.py          # Generación de gráficos
+├── graphics.py          # Generación de gráficos diagnósticos PDF
 └── io/
-    └── read_dat.py      # Lectura de archivos .dat/.est
+    ├── read_dat.py      # Lectura paralela de archivos .dat/.est
+    └── rda.py           # Lectura/escritura nativa bidireccional de .rda (RDX3 gzip)
 ```
 
 ### Módulos Principales
@@ -519,23 +522,24 @@ POD: Percentage of original data
 
 ## Archivos de Salida
 
-### 1. `{varcli}_{anyi}-{anyf}.pkl`
+### 1. `{varcli}_{anyi}-{anyf}.rda`
 
-Archivo pickle con todos los resultados de homogenización:
+Archivo binario nativo de R (`RDX3` comprimido con gzip), compatible en ambos sentidos con `load()`, `dahstat()` y `dahgrid()` de R `climatol 4.5-0` (se mantiene lectura de respaldo para archivos `.pkl` heredados):
 
 ```python
 {
-    'dat': np.ndarray,      # Datos con splits
-    'dat_o': np.ndarray,    # Datos originales
-    'dah': np.ndarray,      # Datos homogeneizados
-    'est_c': pd.DataFrame,  # Estaciones (incluyendo fragmentos)
-    'est_i': pd.DataFrame,  # Estaciones iniciales
-    'iest': List[int],      # Índice a serie original
-    'nsp': List[int],       # Número de splits por estación
-    'breakpoints': List,    # Lista de breakpoints
-    'rmse': np.ndarray,     # RMSE por serie
-    'pod': np.ndarray,      # POD por serie
-    'snht': np.ndarray      # SNHT final por serie
+    'dat': np.ndarray,      # Datos originales con outliers eliminados (nd x nei)
+    'dah': np.ndarray,      # Datos homogeneizados completos (nd x ne)
+    'est_c': pd.DataFrame,  # Estaciones (incluyendo fragmentos, pod, snht, rmse)
+    'nd': int,              # Número de pasos temporales
+    'ndec': int,            # Decimales de salida
+    'uni': str,             # Unidades de la variable
+    'nei': int,             # Número de estaciones iniciales
+    'ne': int,              # Número total de series/fragmentos
+    'nm': int,              # Datos por año
+    'std': int,             # Tipo de estandarización
+    'x': pd.DatetimeIndex,  # Vector de fechas (Date/POSIXct en R)
+    'ini': str,             # Fecha inicial
 }
 ```
 
@@ -695,7 +699,7 @@ sequenceDiagram
     end
     
     H->>H: Calcular RMSE, POD, SNHT
-    H->>U: results, archivos CSV/PKL
+    H->>U: results, archivos CSV/RDA
 ```
 
 ---
@@ -708,4 +712,4 @@ sequenceDiagram
 
 ---
 
-*Documento generado automáticamente para pyclimatol v0.1.0*
+*Documentación actualizada para pyclimatol v4.5.0*
