@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional, Sequence, Union
 import numpy as np
 import pandas as pd
 
+from .io.rda import load_homogen_data, save_homogen_rda, save_rda
 from .io.read_dat import read_dat
 from .utils import format_date, r_rle, r_round, unsufix
 
@@ -39,7 +40,7 @@ def outrename(
     try:
         fbn = f"{varcli}_{anyi}-{anyf}"
         fbn2 = f"{varcli}-{suffix}_{anyi}-{anyf}"
-        for ext in ('.txt', '.pdf', '.pkl', '_out.csv', '_brk.csv', '_stats.csv'):
+        for ext in ('.txt', '.pdf', '.rda', '.pkl', '_out.csv', '_brk.csv', '_stats.csv'):
             src = f"{fbn}{ext}"
             dst = f"{fbn2}{ext}"
             if os.path.exists(src):
@@ -58,19 +59,25 @@ def datrestore(
     QCout: bool = False,
     working_dir: Optional[str] = None,
     verb: bool = True,
+    log_fn: Optional[Any] = None,
 ) -> None:
     """
     Restore outliers flagged with Deleted < 0 into the homogenized series `dah`.
+    Supports native R .rda files (and falls back to legacy .pkl).
     Matches R climatol 4.5-0 datrestore() (clihomog.R lines 2802-2831).
     """
+    def _log(msg: str = '') -> None:
+        if log_fn is not None:
+            log_fn(msg)
+        elif verb:
+            print(msg)
+
     original_dir = os.getcwd()
     if working_dir:
         os.chdir(working_dir)
     try:
         fbn = f"{varcli}_{anyi}-{anyf}"
-        fpkl = f"{fbn}.pkl"
-        with open(fpkl, 'rb') as fh:
-            data = pickle.load(fh)
+        data, resolved_path = load_homogen_data(fbn)
 
         out_path = f"{varcli}-QC_{anyi}-{anyf}_out.csv" if QCout else f"{fbn}_out.csv"
         dout = pd.read_csv(out_path)
@@ -82,8 +89,7 @@ def datrestore(
 
         dout = dout[dout[anom_col].notna() & (dout[del_col] < 0)].reset_index(drop=True)
         if len(dout) == 0:
-            if verb:
-                print("\nNo deleted data to restore!")
+            _log("\nNo deleted data to restore!")
             return
 
         x_vec = pd.DatetimeIndex(data['x']) if not isinstance(data['x'], pd.DatetimeIndex) else data['x']
@@ -94,8 +100,7 @@ def datrestore(
         codes_all = est_c['Code'].astype(str).tolist()
         codo_all = list(unsufix(codes_all))
 
-        if verb:
-            print("\nRestoring outliers with Deleted<0 in homogenized series:")
+        _log("\nRestoring outliers with Deleted<0 in homogenized series:")
         for k in range(len(dout)):
             code = str(dout.iloc[k, 0])
             dt_str = str(dout.iloc[k, 1])[:10]
@@ -106,16 +111,18 @@ def datrestore(
                 continue
             i_end = i_start - del_val  # since del_val < 0, length = -del_val
             j2 = [idx for idx, c in enumerate(codo_all) if c == code]
-            if verb:
-                print(f"{code} {dt_str} : {-del_val} {obs_val} restored")
+            obs_fmt = f"{int(obs_val)}" if obs_val.is_integer() else f"{obs_val:g}"
+            _log(f"{code} {dt_str} : {-del_val} {obs_fmt} restored")
             if j2:
                 dah[i_start:i_end, j2] = obs_val
 
         data['dah'] = dah
-        with open(fpkl, 'wb') as fh:
-            pickle.dump(data, fh)
-        if verb:
-            print(f"Homogenized series updated in the file {fpkl}")
+        if resolved_path.endswith('.pkl'):
+            with open(resolved_path, 'wb') as fh:
+                pickle.dump(data, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        else:
+            save_homogen_rda(resolved_path, data)
+        _log(f"Homogenized series updated in the file {resolved_path}")
     finally:
         if working_dir:
             os.chdir(original_dir)
@@ -227,10 +234,11 @@ def QCthresholds(
     maxval: Optional[float] = None,
     homog: bool = True,
     verb: bool = True,
-    save_path: Optional[str] = 'QCthresholds.pkl',
+    save_path: Optional[str] = 'QCthresholds.rda',
 ) -> Dict[str, Any]:
     """
     Obtain monthly quantiles for data, first differences, and run lengths.
+    Accepts a DataFrame or a path to an .rda (or legacy .pkl) homogenization file.
     Matches R climatol 4.5-0 QCthresholds() (clihomog.R lines 2834-2898).
     """
     if isinstance(dat, pd.DataFrame):
@@ -238,16 +246,13 @@ def QCthresholds(
         codes = [str(c) for c in dat.columns[1:]]
         mat = dat.iloc[:, 1:].to_numpy(dtype=np.float64)
     elif isinstance(dat, str):
-        if not os.path.exists(dat):
-            raise FileNotFoundError(f"File {dat} not found")
-        with open(dat, 'rb') as fh:
-            loaded = pickle.load(fh)
+        loaded, _ = load_homogen_data(dat)
         nei = int(loaded['nei'])
         codes = [str(c) for c in loaded['est_c']['Code'].iloc[:nei]]
         x_idx = pd.to_datetime(loaded['x'])
         mat = np.asarray(loaded['dah'][:, :nei] if homog else loaded['dat'][:, :nei], dtype=np.float64)
     else:
-        raise TypeError("dat must be a DataFrame or path to a .pkl homogenization file")
+        raise TypeError("dat must be a DataFrame or path to an .rda/.pkl homogenization file")
 
     ne = len(codes)
     probs_arr = np.asarray(probs, dtype=np.float64)
@@ -295,8 +300,11 @@ def QCthresholds(
     }
 
     if save_path:
-        with open(save_path, 'wb') as fh:
-            pickle.dump(out, fh)
+        if save_path.endswith('.pkl'):
+            with open(save_path, 'wb') as fh:
+                pickle.dump(out, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        else:
+            save_rda(save_path, {'thr1': thr1, 'thr2': thr2, 'thr3': thr3})
         if verb:
             print(f"\nThresholds thr1, thr2, thr3 saved into {save_path}")
 

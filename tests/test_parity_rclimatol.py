@@ -26,8 +26,10 @@ from pyclimatol import (
     datsubset,
     dd2m,
     homogen,
+    load_rda,
     outrename,
     read_dat,
+    save_rda,
     snht,
     wtest,
 )
@@ -261,15 +263,16 @@ homogen("Temp", 1961, 2005, test="cuct", inht=30, graphics=FALSE, verb=FALSE)
         assert np.max(np.abs(r_expl.iloc[:, 1:].to_numpy(float) - p_expl.iloc[:, 1:].to_numpy(float))) == 0.0
 
         outrename("Temp", 1961, 2005, "EXPL", working_dir=d_py, verb=False)
-        assert (Path(d_py) / "Temp-EXPL_1961-2005.pkl").exists()
+        assert (Path(d_py) / "Temp-EXPL_1961-2005.rda").exists()
 
         homogen("Temp", 1961, 2005, test="cuct", inht=30, graphics=False, verb=False, n_threads=4, working_dir=d_py)
         r_cbrk = pd.read_csv(Path(d_r) / "Temp_1961-2005_brk.csv")
         p_cbrk = pd.read_csv(Path(d_py) / "Temp_1961-2005_brk.csv")
         pd.testing.assert_frame_equal(r_cbrk, p_cbrk)
 
-        qct = QCthresholds(str(Path(d_py) / "Temp_1961-2005.pkl"), verb=False, save_path=str(Path(d_py) / "qct.pkl"))
+        qct = QCthresholds(str(Path(d_py) / "Temp_1961-2005.rda"), verb=False, save_path=str(Path(d_py) / "qct.rda"))
         assert qct["thr1"].shape == (6, 5, 12)
+        assert (Path(d_py) / "qct.rda").exists()
 
 
 def test_exact_parity_5year_subset_4_threads():
@@ -563,3 +566,60 @@ dahstat("PrTest", 2023, 2025, stat="series")
         p_out = pd.read_csv(Path(d_py12) / "PrTest_2023-2025_out.csv")
         pd.testing.assert_frame_equal(r_out, p_out)
         assert int((p_out["Deleted"] < 0).sum()) >= 2
+
+
+def test_bidirectional_rda_interoperability_r_and_python():
+    """
+    Verify 100% bidirectional .rda compatibility between pyclimatol and live R climatol 4.5-0:
+      1) pyclimatol.homogen() writes Temp_1961-2005.rda -> R load() & dahstat() & QCthresholds() consume it.
+      2) R homogen() writes Temp_1961-2005.rda -> pyclimatol load_rda() & dahstat() & QCthresholds() consume it.
+    """
+    with tempfile.TemporaryDirectory(prefix="rda_py2r_") as d_py, \
+         tempfile.TemporaryDirectory(prefix="rda_r2py_") as d_r:
+        for d in (d_py, d_r):
+            shutil.copy(_find_temp_input("Temp_1961-2005.dat"), d)
+            shutil.copy(_find_temp_input("Temp_1961-2005.est"), d)
+
+        # 1. Python creates .rda -> R loads and runs dahstat() + QCthresholds() on Python's .rda
+        homogen("Temp", 1961, 2005, graphics=False, verb=False, logf=True, n_threads=4, working_dir=d_py)
+        py_rda = Path(d_py) / "Temp_1961-2005.rda"
+        assert py_rda.exists() and py_rda.stat().st_size > 0
+        # Verify .txt includes R-style per-station SNHT/RMSE/POD table and frequency tails
+        py_txt = (Path(d_py) / "Temp_1961-2005.txt").read_text(encoding="utf-8")
+        assert "RMSE: Root mean squared error" in py_txt
+        assert "Frequency distribution tails of residual anomalies" in py_txt
+        assert "Temp_1961-2005.rda" in py_txt
+
+        _run_r_script(Path(d_py), """
+load("Temp_1961-2005.rda")
+stopifnot(is.matrix(dat), is.matrix(dah), is.data.frame(est.c), inherits(x, "Date"))
+stopifnot(sum(is.nan(dat)) == 0, sum(is.na(dat)) > 0)
+dahstat("Temp", 1961, 2005, stat="series")
+dahstat("Temp", 1961, 2005, stat="me")
+QCthresholds("Temp_1961-2005.rda", verb=FALSE)
+""")
+        r_on_py_ser = pd.read_csv(Path(d_py) / "Temp_1961-2005_series.csv")
+        r_on_py_flg = pd.read_csv(Path(d_py) / "Temp_1961-2005_flags.csv")
+        r_on_py_me = pd.read_csv(Path(d_py) / "Temp_1961-2005_me.csv")
+
+        # 2. R creates .rda -> Python loads and runs dahstat() + QCthresholds() on R's .rda
+        _run_r_script(Path(d_r), """
+homogen("Temp", 1961, 2005, graphics=FALSE, verb=FALSE)
+""")
+        r_rda = Path(d_r) / "Temp_1961-2005.rda"
+        raw_r = load_rda(str(r_rda))
+        assert "est.c" in raw_r and "dah" in raw_r and "dat" in raw_r
+
+        dahstat("Temp", 1961, 2005, stat="series", working_dir=d_r, verb=False)
+        dahstat("Temp", 1961, 2005, stat="me", working_dir=d_r, verb=False)
+        qct_r = QCthresholds(str(r_rda), verb=False, save_path=str(Path(d_r) / "qct_from_r.rda"))
+        assert qct_r["thr1"].shape == (6, 5, 12)
+
+        py_on_r_ser = pd.read_csv(Path(d_r) / "Temp_1961-2005_series.csv")
+        py_on_r_flg = pd.read_csv(Path(d_r) / "Temp_1961-2005_flags.csv")
+        py_on_r_me = pd.read_csv(Path(d_r) / "Temp_1961-2005_me.csv")
+
+        # Cross-verify Python-written .rda consumed by R == R-written .rda consumed by Python!
+        pd.testing.assert_frame_equal(r_on_py_ser, py_on_r_ser)
+        pd.testing.assert_frame_equal(r_on_py_flg, py_on_r_flg)
+        pd.testing.assert_frame_equal(r_on_py_me, py_on_r_me)

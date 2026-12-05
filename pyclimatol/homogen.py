@@ -11,7 +11,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import math
 import os
-import pickle
 import shutil
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -40,6 +39,7 @@ from ._kernels import (
     update_stats_and_norm_chunk_kernel,
     warmup_kernels,
 )
+from .io.rda import load_homogen_data, save_homogen_rda
 from .io.read_dat import read_dat
 from .quality_control import quality_control
 from .tests import cuct, snht, wtest
@@ -1477,26 +1477,73 @@ def homogen(
         else:
             log(f"\n======== End of the missing data infilling process, after {elapsed.total_seconds():.2f} secs")
 
+        def _fmt_r_summary(arr: np.ndarray) -> str:
+            valid = arr[np.isfinite(arr)]
+            if valid.size == 0:
+                return "   Min. 1st Qu.  Median    Mean 3rd Qu.    Max.\n     NA      NA      NA      NA      NA      NA"
+            q0, q25, q50, q75, q100 = np.quantile(valid, [0.0, 0.25, 0.50, 0.75, 1.0], method='linear')
+            mn = float(np.mean(valid))
+            return (
+                "   Min. 1st Qu.  Median    Mean 3rd Qu.    Max.\n"
+                f"{q0:7.2f} {q25:7.2f} {q50:7.2f} {mn:7.2f} {q75:7.2f} {q100:7.2f}"
+            )
+
+        def _fmt_r_tail(arr: np.ndarray, probs: Sequence[float], labels: Sequence[str]) -> str:
+            valid = arr[np.isfinite(arr)]
+            hdr = " ".join(f"{lb:>6s}" for lb in labels)
+            if valid.size == 0:
+                vals_s = " ".join(f"{'NA':>6s}" for _ in labels)
+            else:
+                qs = r_round(np.quantile(valid, probs, method='linear'), 1)
+                vals_s = " ".join(f"{float(v):6.1f}" for v in qs)
+            return f"{hdr}\n{vals_s}"
+
         log("\n----------- Final calculations :")
         if inhtest == 'SNHT':
             log("\n SNHT: Standard normal homogeneity test (on anomaly series)")
         else:
             log("\n CucT: Cucconi test (on anomaly series)")
-        log(str(pd.Series(inhx).describe()))
+        log(_fmt_r_summary(inhx))
+
+        log("\n RMSE: Root mean squared error of the estimated data")
+        log(_fmt_r_summary(rmse_raw))
 
         mean_rmse = float(np.nanmean(rmse_raw))
         sedec = max(1, 2 - int(math.ceil(math.log10(mean_rmse)))) if mean_rmse > 0.0 else 1
         rmse = r_round(rmse_raw, sedec)
 
+        log("\n POD: Percentage of original data")
+        log(_fmt_r_summary(pod.astype(np.float64)))
+
         est_c = est_c.copy()
-        est_c['pod'] = pod
+        est_c['pod'] = pod.astype(np.float64)
         est_c[test] = inhx
         est_c['rmse'] = rmse
         est_c.index = np.arange(1, ne + 1)
 
-        # Save outputs matching R lines 2674-2728
-        # Store original unmodified dat (nd x nei) in results['dat'] like R line 2675!
-        pkl_results: Dict[str, Any] = {
+        # Per-station diagnostic table matching R clihomog.R lines 2645-2647
+        codes_final = est_c['Code'].astype(str).tolist()
+        names_final = est_c['Name'].astype(str).tolist()
+        code_w = max(4, max((len(c) for c in codes_final), default=4))
+        log(f"\n      {inhtest:>6s}  {'RMSE':>7s}  {'POD':>4s}  {'Code':<{code_w}s}  Name")
+        for idx_r in range(ne):
+            s_v = "NA" if np.isnan(inhx[idx_r]) else f"{inhx[idx_r]:6.1f}"
+            r_v = "NA" if np.isnan(rmse[idx_r]) else f"{rmse[idx_r]:7.{sedec}f}"
+            log(f"{idx_r + 1:4d}  {s_v:>6s}  {r_v:>7s}  {int(pod[idx_r]):4d}  {codes_final[idx_r]:<{code_w}s}  {names_final[idx_r]}")
+
+        # Frequency distribution tails of residual anomalies and SNHT (R lines 2648-2656)
+        log(f"\nFrequency distribution tails of residual anomalies and {inhtest}\n")
+        log("Left tail of standardized anomalies:")
+        log(_fmt_r_tail(sanom, (0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1), ("0.1%", "0.2%", "0.5%", "1%", "2%", "5%", "10%")))
+        log("Right tail of standardized anomalies:")
+        log(_fmt_r_tail(sanom, (0.9, 0.95, 0.98, 0.99, 0.995, 0.998, 0.999), ("90%", "95%", "98%", "99%", "99.5%", "99.8%", "99.9%")))
+        log(f"Right tail of {inhtest} on windows of {2 * int(swa)} terms with up to {nref_list[2]} references:")
+        log(_fmt_r_tail(tVx_final, (0.9, 0.95, 0.98, 0.99, 0.995, 0.998, 0.999), ("90%", "95%", "98%", "99%", "99.5%", "99.8%", "99.9%")))
+        log(f"Right tail of {inhtest} with up to {nref_list[2]} references:")
+        log(_fmt_r_tail(inhx, (0.9, 0.95, 0.98, 0.99, 0.995, 0.998, 0.999), ("90%", "95%", "98%", "99%", "99.5%", "99.8%", "99.9%")))
+
+        # Save outputs in native R .rda (RDX3 gzip) format matching clihomog.R lines 2674-2679
+        rda_results: Dict[str, Any] = {
             'dat': dat_o,
             'dah': dah,
             'nd': nd,
@@ -1520,14 +1567,13 @@ def homogen(
             'pod': pod,
         }
         if corm is not None and ct is not None:
-            pkl_results['corm'] = corm
-            pkl_results['ct'] = ct
+            rda_results['corm'] = corm
+            rda_results['ct'] = ct
 
-        pkl_file = f"{fbas}.pkl"
-        with open(pkl_file, 'wb') as fh:
-            pickle.dump(pkl_results, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        rda_file = f"{fbas}.rda"
+        save_homogen_rda(rda_file, rda_results)
 
-        results: Dict[str, Any] = dict(pkl_results)
+        results: Dict[str, Any] = dict(rda_results)
         results['sanom'] = sanom
 
         # Breakpoints CSV (sorted by Code, Date)
@@ -1589,9 +1635,18 @@ def homogen(
         out_df.to_csv(out_file, index=False, na_rep='NA', encoding='utf-8-sig')
         if restore_needed:
             from .tools import datrestore
-            datrestore(varcli, anyi, anyf, verb=verb)
-            with open(pkl_file, 'rb') as fh:
-                results = pickle.load(fh)
+            datrestore(varcli, anyi, anyf, verb=verb, log_fn=log)
+            restored_data, _ = load_homogen_data(rda_file)
+            results['dah'] = restored_data['dah']
+
+        log("\n----------- Generated output files: -------------------------\n")
+        log(f"{fbas}.txt : Text output of the whole process")
+        log(f"{fbas}_out.csv : List of corrected outliers")
+        if not metad:
+            log(f"{fbas}_brk.csv : List of corrected breaks")
+        if graphics:
+            log(f"{fbas}.pdf : Diagnostic graphics")
+        log(f"{fbas}.rda : Homogenization results (native R RDX3 format, compatible with R climatol & pyclimatol)")
 
         # Stats CSV (convenience summary matching existing pyclimatol output)
         stats_df = pd.DataFrame({

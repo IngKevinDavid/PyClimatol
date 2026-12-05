@@ -545,11 +545,14 @@ def dd2m_chunk_kernel(
 ) -> None:
     """
     Pure Numba nogil monthly aggregation for dd2m() over station columns [i_start, i_end).
-    valm: 1=sum, 2=mean (2-pass R precision), 3=max, 4=min, 5=sd (ddof=1).
+    Uses Knuth TwoSum (106-bit compensated accumulation) to match R's x87 80-bit LDOUBLE sum/mean.
+    valm: 1=sum, 2=mean (2-pass compensated), 3=max, 4=min, 5=sd (ddof=1).
     """
     nrows = dat_v.shape[0]
     s = np.empty(n_months, dtype=np.float64)
+    s_err = np.empty(n_months, dtype=np.float64)
     corr = np.empty(n_months, dtype=np.float64)
+    corr_err = np.empty(n_months, dtype=np.float64)
     c = np.empty(n_months, dtype=np.int64)
     na_c = np.empty(n_months, dtype=np.int64)
 
@@ -563,7 +566,9 @@ def dd2m_chunk_kernel(
                 s[m] = np.inf
             else:
                 s[m] = 0.0
+            s_err[m] = 0.0
             corr[m] = 0.0
+            corr_err[m] = 0.0
 
         for r in range(nrows):
             m = row_ids_v[r]
@@ -579,30 +584,46 @@ def dd2m_chunk_kernel(
                     if v < s[m]:
                         s[m] = v
                 else:
-                    s[m] += v
+                    # Knuth TwoSum for exact compensated accumulation
+                    t = s[m] + v
+                    bb = t - s[m]
+                    s_err[m] += (s[m] - (t - bb)) + (v - bb)
+                    s[m] = t
 
-        if valm == 2 or valm == 5:
+        if valm == 1:
+            for m in range(n_months):
+                s[m] = s[m] + s_err[m]
+        elif valm == 2 or valm == 5:
             for m in range(n_months):
                 if c[m] > 0:
-                    s[m] = s[m] / c[m]
-            for r in range(nrows):
-                m = row_ids_v[r]
-                v = dat_v[r, ie]
-                if not math.isnan(v):
-                    corr[m] += v - s[m]
-            for m in range(n_months):
-                if c[m] > 0:
-                    s[m] = s[m] + corr[m] / c[m]
-
-        if valm == 5:
-            for m in range(n_months):
-                corr[m] = 0.0
+                    s[m] = (s[m] + s_err[m]) / c[m]
             for r in range(nrows):
                 m = row_ids_v[r]
                 v = dat_v[r, ie]
                 if not math.isnan(v):
                     d = v - s[m]
-                    corr[m] += d * d
+                    t = corr[m] + d
+                    bb = t - corr[m]
+                    corr_err[m] += (corr[m] - (t - bb)) + (d - bb)
+                    corr[m] = t
+            for m in range(n_months):
+                if c[m] > 0:
+                    s[m] = s[m] + (corr[m] + corr_err[m]) / c[m]
+
+        if valm == 5:
+            for m in range(n_months):
+                corr[m] = 0.0
+                corr_err[m] = 0.0
+            for r in range(nrows):
+                m = row_ids_v[r]
+                v = dat_v[r, ie]
+                if not math.isnan(v):
+                    d = v - s[m]
+                    sq = d * d
+                    t = corr[m] + sq
+                    bb = t - corr[m]
+                    corr_err[m] += (corr[m] - (t - bb)) + (sq - bb)
+                    corr[m] = t
 
         for m in range(n_months):
             if na_c[m] / zp[m] > namax_frac:
@@ -610,7 +631,7 @@ def dd2m_chunk_kernel(
             elif valm == 1:
                 dm[m, ie] = s[m]
             elif valm == 5:
-                dm[m, ie] = math.sqrt(corr[m] / (c[m] - 1)) if c[m] >= 2 else np.nan
+                dm[m, ie] = math.sqrt((corr[m] + corr_err[m]) / (c[m] - 1)) if c[m] >= 2 else np.nan
             else:
                 dm[m, ie] = s[m] if c[m] > 0 else np.nan
 

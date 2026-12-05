@@ -4,7 +4,7 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
 [![Climatol 4.5-0 Parity](https://img.shields.io/badge/Climatol%204.5--0-100%25%20Parity-brightgreen.svg)](https://climatol.eu)
 
-**PyClimatol** es una implementación en Python del paquete de R **climatol (v4.5-0)** para el control de calidad, homogeneización automática y relleno de datos faltantes en series climáticas e hidrometeorológicas. Está acelerada con kernels compilados en **Numba (`nogil=True`)** y procesamiento multihilo determinista bit a bit, logrando **100 % de paridad numérica exacta** con R `climatol 4.5-0` y aceleraciones medidas de **62x a 92x**.
+**PyClimatol** es una implementación en Python del paquete de R **climatol (v4.5-0)** para el control de calidad, homogeneización automática y relleno de datos faltantes en series climáticas e hidrometeorológicas. Está acelerada con kernels compilados en **Numba (`nogil=True`)** y procesamiento multihilo determinista bit a bit, logrando **100 % de paridad numérica exacta** con R `climatol 4.5-0` y **interoperabilidad nativa bidireccional de archivos `.rda` (formato binario `RDX3` comprimido con gzip de R, sin necesidad de tener R instalado)**.
 
 ---
 
@@ -100,12 +100,13 @@ pyclimatol.dahstat("Temp", 1961, 2005, stat="series")
 | `dd2m()` | Agregación de series diarias/subdiarias a mensuales (`sum`, `mean`, `max`, `min`, `sd`) en paralelo | `dd2m()` |
 | `dahstat()` | Extracción de series homogeneizadas, banderas (`flags`), medias, medianas, cuantiles y tendencias OLS (`tnd`/`pval`) | `dahstat()` |
 | `read_dat()` | Lector de archivos `.dat` y `.est` con mapeo `mmap` y parseo paralelo | `dat2mat` / lectura interna |
+| `save_rda()` / `load_rda()` | Escritura y lectura nativa de archivos `.rda` (`RDX3` gzip) compatibles en ambos sentidos con `load()`, `dahstat()` y `dahgrid()` de R | `save()` / `load()` de R |
 | `quality_control()` | Control de rango, outliers extremos (`niqd`), picos y rachas constantes (`rle` con umbral Poisson) | Fase QC en `homogen()` |
 | `snht()` / `cuct()` / `wtest()` | Tests de homogeneidad estándar normal (SNHT), Cucconi y ventanas deslizantes | `snht()`, `cuct()`, `wtest()` |
 | `datsubset()` | Recorte temporal y filtrado por años mínimos disponibles (`minny`) | `datsubset()` |
-| `datrestore()` | Restauración de pares recíprocos de outliers marcados (`Deleted < 0`) | `datrestore()` |
+| `datrestore()` | Restauración de pares recíprocos de outliers marcados (`Deleted < 0`) en `.rda` | `datrestore()` |
 | `outrename()` | Renombrado de archivos de salida en modo `onlyQC` | `outrename()` |
-| `QCthresholds()` | Cálculo de umbrales estadísticos de control de calidad a partir de `.pkl` | `QCthresholds()` |
+| `QCthresholds()` | Cálculo de umbrales estadísticos de control de calidad a partir de `.rda` (o `.pkl` heredados) | `QCthresholds()` |
 
 ---
 

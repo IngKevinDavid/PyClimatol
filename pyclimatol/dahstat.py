@@ -7,13 +7,14 @@ Exact replica of dahstat() in R climatol 4.5-0 (Rclimatol/R/clihomog.R lines 706
 from __future__ import annotations
 
 import os
-import pickle
 from typing import Any, List, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
 from scipy import stats
 
+from ._kernels import dd2m_chunk_kernel
+from .io.rda import load_homogen_data
 from .utils import format_date, r_round, unsufix
 
 
@@ -85,12 +86,7 @@ def dahstat(
             long = False
 
         fbas = f"{varcli}_{anyi}-{anyf}"
-        pkl_file = f"{fbas}.pkl"
-        if not os.path.exists(pkl_file):
-            raise FileNotFoundError(f"Homogenization results file not found: {pkl_file}")
-
-        with open(pkl_file, 'rb') as fh:
-            data = pickle.load(fh)
+        data, _ = load_homogen_data(fbas)
 
         dah: np.ndarray = np.asarray(data['dah'], dtype=np.float64)
         dat: np.ndarray = np.asarray(data['dat'], dtype=np.float64)
@@ -221,21 +217,18 @@ def dahstat(
         if nm == 0:
             if verb:
                 print("Computing monthly aggregates... ", end="")
-            funm = {1: 'sum', 2: 'mean', 3: 'max', 4: 'min'}.get(valm, 'mean')
             ym_keys = x_sel.strftime('%Y-%m')
-            df_tmp = pd.DataFrame(dah_sel, columns=range(ne_sel))
-            df_tmp['_ym'] = ym_keys
-            grouped = df_tmp.groupby('_ym', sort=True)
-            if funm == 'sum':
-                dm_df = grouped.sum()
-            elif funm == 'max':
-                dm_df = grouped.max()
-            elif funm == 'min':
-                dm_df = grouped.min()
-            else:
-                dm_df = grouped.mean()
-            dm = r_round(dm_df.to_numpy(dtype=np.float64), ndec)
-            xm = dm_df.index.tolist()
+            uniq_ym = sorted(ym_keys.unique())
+            ym_to_id = {ym: idx for idx, ym in enumerate(uniq_ym)}
+            row_ids = np.asarray([ym_to_id[ym] for ym in ym_keys], dtype=np.int64)
+            n_months = len(uniq_ym)
+            zp = np.bincount(row_ids, minlength=n_months).astype(np.float64)
+            dm_raw = np.empty((n_months, ne_sel), dtype=np.float64)
+            dah_f = np.asfortranarray(dah_sel, dtype=np.float64)
+            valm_code = int(valm) if valm in (1, 2, 3, 4, 5) else 2
+            dd2m_chunk_kernel(0, ne_sel, dah_f, row_ids, zp, n_months, valm_code, 1.0, dm_raw)
+            dm = r_round(dm_raw, ndec)
+            xm = uniq_ym
             if verb:
                 print("Done.")
             nm = 12

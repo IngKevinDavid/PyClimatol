@@ -7,6 +7,7 @@ GIL-free multithreading.
 from .dahstat import dahstat
 from .dd2m import dd2m
 from .homogen import homogen
+from .io.rda import load_rda, save_rda
 from .io.read_dat import read_dat
 from .quality_control import quality_control
 from .tests import cuct, snht, wtest
@@ -23,6 +24,8 @@ __all__ = [
     'dd2m',
     'dahstat',
     'read_dat',
+    'save_rda',
+    'load_rda',
     'snht',
     'cuct',
     'wtest',
