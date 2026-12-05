@@ -818,6 +818,8 @@ def homogen(
                     only_qc=True,
                     expl=expl,
                     verb=verb,
+                    n_threads=n_threads,
+                    executor=executor,
                 )
             if deld > 0:
                 from .tools import outrename
@@ -1196,6 +1198,7 @@ def homogen(
                                 ct=ct, splc=splc, swa=swa, wd=wd_list, nref=nref_list,
                                 metad=metad, cumc=cumc, nclust=nclust, grdcol=grdcol,
                                 mapcol=mapcol, cex=cex, only_qc=True, expl=expl, verb=verb,
+                                n_threads=n_threads, executor=executor,
                             )
                         return {'dat': dat, 'est_c': est_c}
 
@@ -1810,6 +1813,8 @@ def homogen(
                 only_qc=False,
                 expl=expl,
                 verb=verb,
+                n_threads=n_threads,
+                executor=executor,
             )
 
         if wbrconv:

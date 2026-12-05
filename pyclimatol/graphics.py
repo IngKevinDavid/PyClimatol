@@ -1,25 +1,39 @@
 """
-pyclimatol/graphics.py - Diagnostic PDF graphics with visual and structural
-parity to R climatol 4.5-0 (clihomog.R lines 1437-2758).
+pyclimatol/graphics.py - High-speed native streaming PDF 1.4 diagnostic graphics
+with exact visual and structural parity to R climatol 4.5-0 (clihomog.R L1437-2758).
+
+Uses Numba (nogil=True) vector encoders + multithreaded zlib compression via
+pyclimatol._pdf_engine (zero Matplotlib overhead, Core-14 Helvetica fonts,
+bounded streaming RAM, bit-for-bit deterministic across n_threads).
 """
 
 from __future__ import annotations
 
 import colorsys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import math
 import re
+import zlib
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.colors import ListedColormap
-from matplotlib.ticker import FuncFormatter, LogLocator, MaxNLocator, NullLocator
 import numpy as np
 from scipy.cluster.hierarchy import dendrogram
 
-from ._world_map import draw_world_borders
+from ._pdf_engine import (
+    StreamingPDFWriter,
+    encode_filled_circles_bytes,
+    encode_filled_squares_bytes,
+    encode_polyline_bytes,
+    encode_vlines_bytes,
+    hex_to_rgb,
+    pdf_multiline_text,
+    pdf_rgb_fill,
+    pdf_rgb_stroke,
+    pdf_text_cmd,
+    warmup_pdf_kernels,
+)
+from ._world_map import _load_world_borders
 
 
 # Exact R climatol 4.5-0 color palette (clihomog.R lines 1315-1319)
@@ -43,35 +57,24 @@ _COLORES2 = _COLORES + [
     '#0000cd',  # mediumblue
     '#66cdaa',  # mediumaquamarine
 ]
-# Second differences boxplot fill: R hsv(0.2, 0.5, 1) -> (0.8, 1.0, 0.5)
-_SDIF_FILL = '#ccff80'
-# Standardized anomalies base fill: R 'green' -> #00ff00
-_SANOM_GREEN = '#00ff00'
-
-# R pch=1..9 marker mapping for station cluster map when ne > 99
-# (circle, triangle-up, plus, cross, diamond, triangle-down, square-x/square, star, diamond-plus)
-_R_PCH_MARKERS = {
-    1: ('o', False),
-    2: ('^', False),
-    3: ('+', True),
-    4: ('x', True),
-    5: ('D', False),
-    6: ('v', False),
-    7: ('s', False),
-    8: ('*', True),
-    9: ('d', False),
-}
+_SDIF_FILL = '#ccff80'    # R hsv(0.2, 0.5, 1)
+_SANOM_GREEN = '#00ff00'  # R 'green'
 
 # Standard R pdf() square page geometry (7 x 7 inches = 504 x 504 pt)
-_FIGSIZE = (7.0, 7.0)
-_DEFAULT_MARGINS = dict(left=0.14, right=0.94, bottom=0.145, top=0.87)
-_ANOM_MARGINS = dict(left=0.14, right=0.915, bottom=0.145, top=0.87)
-_MAP_MARGINS = dict(left=0.14, right=0.88, bottom=0.13, top=0.87)
-_FINAL_MARGINS = dict(left=0.14, right=0.94, bottom=0.14, top=0.87, hspace=0.0)
+_PAGE_W = 504.0
+_PAGE_H = 504.0
+# Standard plot box (matches R par(mar=c(5.1, 4.1, 4.1, 2.1)))
+_BOX_STD = (70.0, 74.0, 474.0, 438.0)     # x0, y0, x1, y1
+_BOX_ANOM = (70.0, 74.0, 460.0, 438.0)    # extra right room for min.d./n.ref.
+_BOX_FINAL_TOP = (70.0, 256.0, 474.0, 438.0)
+_BOX_FINAL_BOT = (70.0, 74.0, 474.0, 256.0)
+_COMPRESS_LEVEL = 3
 
 
+# ---------------------------------------------------------------------------
+# Color, tick, histogram, and moving-filter utilities (exact R semantics)
+# ---------------------------------------------------------------------------
 def _parse_r_color(col: Optional[str], default: str = '#666666') -> str:
-    """Convert R color expressions like grey(.4) or gray(0.3) to hex strings."""
     if not col:
         return default
     s = str(col).strip()
@@ -91,20 +94,20 @@ def _parse_r_color(col: Optional[str], default: str = '#666666') -> str:
     return r_named.get(s.lower(), s)
 
 
-def _r_rainbow_rev(n: int = 16) -> List[str]:
-    """Replicate R rev(rainbow(n, start=0, end=2/3)) discrete colormap."""
+def _r_rainbow_rev_rgb(n: int = 16) -> np.ndarray:
+    """Return (n, 3) uint8 RGB array replicating R rev(rainbow(n, start=0, end=2/3))."""
+    out = np.zeros((max(1, n), 3), dtype=np.uint8)
     if n <= 1:
-        return ['#0000ff']
-    cols = []
+        out[0] = (0, 0, 255)
+        return out
     for k in range(n):
         hue = (2.0 / 3.0) * (1.0 - float(k) / float(n - 1))
         r, g, b = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
-        cols.append(f'#{int(round(r * 255)):02x}{int(round(g * 255)):02x}{int(round(b * 255)):02x}')
-    return cols
+        out[k] = (int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
+    return out
 
 
 def _r_pretty(lo: float, hi: float, n: int = 5) -> np.ndarray:
-    """Approximate R's pretty(c(lo, hi), n) tick/break generator."""
     if not np.isfinite(lo) or not np.isfinite(hi):
         return np.array([0.0, 1.0])
     if hi <= lo:
@@ -125,27 +128,18 @@ def _r_pretty(lo: float, hi: float, n: int = 5) -> np.ndarray:
     stop = math.ceil(hi / step) * step
     n_steps = max(1, int(round((stop - start) / step)))
     arr = start + np.arange(n_steps + 1, dtype=np.float64) * step
-    # Snap tiny floating-point noise near zero
     arr[np.abs(arr) < step * 1e-10] = 0.0
     return arr
 
 
 def _r_hist_breaks(vals: np.ndarray, nbins: Optional[int] = None) -> np.ndarray:
-    """Replicate R hist(..., breaks=...) using Sturges rule + pretty breaks."""
     vmin = float(np.min(vals))
     vmax = float(np.max(vals))
-    if nbins is None:
-        n_target = max(1, int(math.ceil(math.log2(max(1, vals.size)) + 1.0)))
-    else:
-        n_target = max(1, int(nbins))
+    n_target = max(1, int(math.ceil(math.log2(max(1, vals.size)) + 1.0))) if nbins is None else max(1, int(nbins))
     return _r_pretty(vmin, vmax, n=n_target)
 
 
 def _r_hist_counts(vals: np.ndarray, breaks: np.ndarray) -> np.ndarray:
-    """
-    Replicate R hist(..., right=TRUE, include.lowest=TRUE) binning semantics:
-    [b0, b1], (b1, b2], ..., (b_{k-1}, b_k].
-    """
     k = len(breaks) - 1
     if k <= 0 or vals.size == 0:
         return np.zeros(max(0, k), dtype=np.int64)
@@ -158,7 +152,6 @@ def _r_hist_counts(vals: np.ndarray, breaks: np.ndarray) -> np.ndarray:
 
 
 def _r_boxplot_stats_fallback(col: np.ndarray, coef: float = 1.5) -> Optional[Dict[str, Any]]:
-    """Fallback Tukey fivenum boxplot stats when qc_info did not precompute them."""
     v = col[np.isfinite(col)]
     n = v.size
     if n == 0:
@@ -182,7 +175,6 @@ def _r_boxplot_stats_fallback(col: np.ndarray, coef: float = 1.5) -> Optional[Di
 
 
 def _r_pad(lo: float, hi: float, frac: float = 0.04) -> Tuple[float, float]:
-    """Apply base-R xaxs='r' / yaxs='r' 4% range expansion."""
     span = hi - lo
     if span <= 0.0 or not np.isfinite(span):
         pad = abs(lo) * frac if lo != 0.0 else 0.5
@@ -191,77 +183,22 @@ def _r_pad(lo: float, hi: float, frac: float = 0.04) -> Tuple[float, float]:
     return lo - pad, hi + pad
 
 
-def _fmt_num_label(v: float) -> str:
-    """Format tick/bin label cleanly like base R."""
+def _fmt_num(v: float) -> str:
+    if abs(v) < 1e-12:
+        return "0"
     if abs(v - round(v)) < 1e-9:
-        return str(int(round(v)))
-    return f"{v:g}"
+        val = int(round(v))
+        return f"\u2212{-val}" if val < 0 else str(val)
+    s = f"{abs(v):g}"
+    return f"\u2212{s}" if v < 0 else s
 
 
-def _r_style_rcparams(cex: float = 1.1) -> Dict[str, Any]:
-    """Return Matplotlib rcParams dict matching base R pdf() Helvetica styling."""
-    base_pt = 11.5 * float(cex)
-    title_pt = 13.5 * float(cex)
-    return {
-        'font.family': 'sans-serif',
-        'font.sans-serif': ['Helvetica', 'Arial', 'DejaVu Sans'],
-        'axes.unicode_minus': True,
-        'pdf.fonttype': 42,
-        'axes.edgecolor': 'black',
-        'axes.linewidth': 0.8,
-        'axes.titlesize': title_pt,
-        'axes.titleweight': 'bold',
-        'axes.titlepad': 14.0,
-        'axes.labelsize': base_pt,
-        'axes.labelpad': 8.0,
-        'xtick.labelsize': base_pt * 0.96,
-        'ytick.labelsize': base_pt * 0.96,
-        'xtick.direction': 'out',
-        'ytick.direction': 'out',
-        'xtick.major.size': 5.5,
-        'ytick.major.size': 5.5,
-        'xtick.major.width': 0.8,
-        'ytick.major.width': 0.8,
-        'xtick.major.pad': 5.5,
-        'ytick.major.pad': 5.5,
-        'figure.facecolor': 'white',
-        'axes.facecolor': 'white',
-        'savefig.facecolor': 'white',
-    }
-
-
-def _apply_r_grid(ax, grdcol: str, axis: str = 'both') -> None:
-    """Apply R-style dotted background grid (lty=3)."""
-    ax.set_axisbelow(True)
-    ax.grid(True, which='major', axis=axis, color=grdcol, linestyle=(0, (1, 3)), linewidth=0.75, alpha=0.9)
-
-
-def _apply_open_r_axes(ax, show_bottom: bool = True) -> None:
-    """Replicate base-R hist()/barplot()/hclust() open spines (no top/right frame)."""
-    ax.spines['top'].set_visible(False)
-    ax.spines['right'].set_visible(False)
-    ax.spines['bottom'].set_visible(show_bottom)
-    ax.spines['left'].set_position(('outward', 4))
-    if show_bottom:
-        ax.spines['bottom'].set_position(('outward', 4))
-    else:
-        ax.tick_params(axis='x', length=0)
-
-
-def _r_log_formatter(val: float, _pos: Any = None) -> str:
-    """Format log y-ticks as 1e+00, 1e+01, 1e+02, ... matching R barplot(log='y')."""
-    if val <= 0:
-        return ''
-    exp = math.log10(val)
-    if abs(exp - round(exp)) < 1e-6:
-        return f"1e+{int(round(exp)):02d}" if exp >= 0 else f"1e-{int(round(-exp)):02d}"
-    return ''
+def _fmt_log_tick(exp: int) -> str:
+    return f"1e+{exp:02d}" if exp >= 0 else f"1e\u2212{-exp:02d}"
 
 
 def _centered_moving_filter(y: np.ndarray, window: int) -> np.ndarray:
-    """
-    Vectorized centered moving sum replicating R's stats::filter(y, rep(1, w), sides=2).
-    """
+    """Vectorized centered moving sum replicating R's stats::filter(y, rep(1, w), sides=2)."""
     n = y.shape[0]
     if window <= 1:
         return y.astype(np.float64, copy=True)
@@ -280,8 +217,7 @@ def _centered_moving_filter(y: np.ndarray, window: int) -> np.ndarray:
         sums = cs[window:] - cs[:-window]
         nans = cn[window:] - cn[:-window]
         out = np.full(n, np.nan, dtype=np.float64)
-        valid = nans == 0
-        out[half_left:n - half_right] = np.where(valid, sums, np.nan)
+        out[half_left:n - half_right] = np.where(nans == 0, sums, np.nan)
         return out
 
     arr2 = np.asarray(y, dtype=np.float64)
@@ -296,209 +232,816 @@ def _centered_moving_filter(y: np.ndarray, window: int) -> np.ndarray:
     return out2
 
 
-def _new_square_fig(margins: Optional[Dict[str, float]] = None):
-    fig, ax = plt.subplots(figsize=_FIGSIZE)
-    m = _DEFAULT_MARGINS if margins is None else margins
-    fig.subplots_adjust(**m)
-    return fig, ax
+# ---------------------------------------------------------------------------
+# Precomputed Time-Axis & Low-Level PDF Primitive Helpers
+# ---------------------------------------------------------------------------
+def _dates_to_ordinals(x_dates: Sequence[Any]) -> Tuple[np.ndarray, bool]:
+    """Convert DatetimeIndex/datetime sequence to float64 days (or index if numeric)."""
+    if len(x_dates) == 0:
+        return np.empty(0, dtype=np.float64), False
+    first = x_dates[0]
+    if hasattr(first, 'year'):
+        # Convert via timestamp / ordinal days accurately (handles subdaily too)
+        vals = np.empty(len(x_dates), dtype=np.float64)
+        for i, dt in enumerate(x_dates):
+            vals[i] = float(dt.toordinal()) + (
+                getattr(dt, 'hour', 0) * 3600.0
+                + getattr(dt, 'minute', 0) * 60.0
+                + getattr(dt, 'second', 0)
+            ) / 86400.0
+        return vals, True
+    return np.asarray(x_dates, dtype=np.float64), False
 
 
-def _save_text_page(
-    pdf: PdfPages,
+def _compute_time_axis(
+    t_vals: np.ndarray,
+    is_date: bool,
+    x0: float,
+    x1: float,
+) -> Tuple[np.ndarray, List[Tuple[float, str]]]:
+    """Map time vector onto [x0, x1] with 4% R padding and compute R axis.Date ticks."""
+    if t_vals.size == 0:
+        return np.empty(0, dtype=np.float64), []
+    t_lo, t_hi = _r_pad(float(t_vals[0]), float(t_vals[-1]), 0.04)
+    span = max(1e-9, t_hi - t_lo)
+    w = x1 - x0
+    xs_px = x0 + (t_vals - t_lo) * (w / span)
+
+    ticks: List[Tuple[float, str]] = []
+    if is_date:
+        d0 = datetime.fromordinal(max(1, int(math.floor(t_lo))))
+        d1 = datetime.fromordinal(max(1, int(math.ceil(t_hi))))
+        yr_span = (t_hi - t_lo) / 365.25
+        if yr_span >= 3.0:
+            yr_ticks = _r_pretty(float(d0.year), float(d1.year + 1), n=5)
+            yr_ints = sorted({int(round(y)) for y in yr_ticks if abs(y - round(y)) < 1e-6})
+            for yr in yr_ints:
+                if yr < 1:
+                    continue
+                ord_v = float(datetime(yr, 1, 1).toordinal())
+                if t_lo <= ord_v <= t_hi:
+                    ticks.append((x0 + (ord_v - t_lo) * (w / span), str(yr)))
+        elif yr_span >= 0.6:
+            # Step every 3 or 6 months
+            step_m = 6 if yr_span >= 1.5 else 3
+            y, m = d0.year, 1
+            while y <= d1.year + 1:
+                ord_v = float(datetime(y, m, 1).toordinal())
+                if t_lo <= ord_v <= t_hi:
+                    ticks.append((x0 + (ord_v - t_lo) * (w / span), f"{y}-{m:02d}"))
+                m += step_m
+                if m > 12:
+                    m -= 12
+                    y += 1
+        else:
+            raw_t = _r_pretty(t_lo, t_hi, n=5)
+            for tv in raw_t:
+                if t_lo <= tv <= t_hi:
+                    dt = datetime.fromordinal(max(1, int(round(tv))))
+                    ticks.append((x0 + (tv - t_lo) * (w / span), dt.strftime("%Y-%m-%d")))
+    else:
+        for tv in _r_pretty(t_lo, t_hi, n=5):
+            if t_lo <= tv <= t_hi:
+                ticks.append((x0 + (tv - t_lo) * (w / span), _fmt_num(tv)))
+
+    return np.ascontiguousarray(xs_px, dtype=np.float64), ticks
+
+
+def _pdf_box_frame(x0: float, y0: float, x1: float, y1: float, lw: float = 0.75) -> bytes:
+    return (
+        f"q 0 0 0 RG {lw:.2f} w [] 0 d "
+        f"{x0:.2f} {y0:.2f} {x1 - x0:.2f} {y1 - y0:.2f} re S Q\n"
+    ).encode("ascii")
+
+
+def _pdf_dotted_grid(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    x_positions: Sequence[float],
+    y_positions: Sequence[float],
+    grd_hex: str,
+) -> bytes:
+    if not x_positions and not y_positions:
+        return b""
+    parts = [b"q ", pdf_rgb_stroke(grd_hex), b"0.7 w [1 3] 0 d\n"]
+    for xp in x_positions:
+        if x0 < xp < x1:
+            parts.append(f"{xp:.2f} {y0:.2f} m {xp:.2f} {y1:.2f} l\n".encode("ascii"))
+    for yp in y_positions:
+        if y0 < yp < y1:
+            parts.append(f"{x0:.2f} {yp:.2f} m {x1:.2f} {yp:.2f} l\n".encode("ascii"))
+    parts.append(b"S Q\n")
+    return b"".join(parts)
+
+
+def _pdf_x_ticks(
+    ticks: Sequence[Tuple[float, str]],
+    y0: float,
+    tick_fs: float,
+    tick_len: float = 5.5,
+    rotate_90: bool = False,
+) -> bytes:
+    parts = [b"q 0 0 0 RG 0.75 w [] 0 d\n"]
+    for xp, _ in ticks:
+        parts.append(f"{xp:.2f} {y0:.2f} m {xp:.2f} {y0 - tick_len:.2f} l\n".encode("ascii"))
+    parts.append(b"S Q\n")
+    for xp, lbl in ticks:
+        if not lbl:
+            continue
+        if rotate_90:
+            parts.append(
+                pdf_text_cmd(xp, y0 - tick_len - 4.0, lbl, tick_fs, ha='right', va='center', rotate_90=True)
+            )
+        else:
+            parts.append(
+                pdf_text_cmd(xp, y0 - tick_len - tick_fs * 1.02, lbl, tick_fs, ha='center', va='baseline')
+            )
+    return b"".join(parts)
+
+
+def _pdf_y_ticks(
+    ticks: Sequence[Tuple[float, str]],
+    x0: float,
+    tick_fs: float,
+    tick_len: float = 5.5,
+    rotate_90: bool = False,
+) -> bytes:
+    parts = [b"q 0 0 0 RG 0.75 w [] 0 d\n"]
+    for yp, _ in ticks:
+        parts.append(f"{x0:.2f} {yp:.2f} m {x0 - tick_len:.2f} {yp:.2f} l\n".encode("ascii"))
+    parts.append(b"S Q\n")
+    for yp, lbl in ticks:
+        if not lbl:
+            continue
+        if rotate_90:
+            parts.append(
+                pdf_text_cmd(x0 - tick_len - 6.0, yp, lbl, tick_fs, ha='center', va='bottom', rotate_90=True)
+            )
+        else:
+            parts.append(
+                pdf_text_cmd(x0 - tick_len - 4.5, yp, lbl, tick_fs, ha='right', va='center')
+            )
+    return b"".join(parts)
+
+
+def _pdf_open_axes_lines(x0: float, y0: float, x1: float, y1: float, show_bottom: bool = True) -> bytes:
+    """Base-R open left (+ optional bottom) axis spines slightly offset outward."""
+    parts = [b"q 0 0 0 RG 0.75 w [] 0 d\n"]
+    parts.append(f"{x0 - 4.0:.2f} {y0:.2f} m {x0 - 4.0:.2f} {y1:.2f} l S\n".encode("ascii"))
+    if show_bottom:
+        parts.append(f"{x0:.2f} {y0 - 4.0:.2f} m {x1:.2f} {y0 - 4.0:.2f} l S\n".encode("ascii"))
+    parts.append(b"Q\n")
+    return b"".join(parts)
+
+
+def _build_text_page_compressed(
     top_text: str,
     bottom_text: str,
     top_size: float = 34.0,
     bottom_size: float = 24.0,
-    top_y: float = 0.4,
-    bottom_y: float = -0.3,
-) -> None:
-    """Create a blank square R divider/cover page matching plot(-1:1, -1:1, type='n')."""
-    fig, ax = plt.subplots(figsize=_FIGSIZE)
-    fig.subplots_adjust(left=0.05, right=0.95, bottom=0.05, top=0.95)
-    ax.set_xlim(-1.0, 1.0)
-    ax.set_ylim(-1.0, 1.0)
-    ax.axis('off')
-    ax.text(0.0, top_y, top_text, fontsize=top_size, fontweight='normal', ha='center', va='center')
-    ax.text(
-        0.0,
-        bottom_y,
-        bottom_text,
-        fontsize=bottom_size,
-        fontweight='normal',
-        ha='center',
-        va='center',
-        linespacing=1.22,
+    top_y_norm: float = 0.4,
+    bottom_y_norm: float = -0.3,
+) -> bytes:
+    """Render blank 504x504 cover / divider page matching R plot(-1:1, -1:1, type='n')."""
+    # Map [-1, 1] onto [40, 464]
+    y_top = 252.0 + top_y_norm * 212.0
+    y_bot = 252.0 + bottom_y_norm * 212.0
+    raw = (
+        pdf_multiline_text(252.0, y_top, top_text, top_size, bold=False, ha='center', va='center')
+        + pdf_multiline_text(252.0, y_bot, bottom_text, bottom_size, bold=False, ha='center', va='center', linespacing=1.22)
     )
-    pdf.savefig(fig)
-    plt.close(fig)
+    return zlib.compress(raw, level=_COMPRESS_LEVEL)
 
 
-def _plot_r_boxplot_group(
-    pdf: PdfPages,
-    stats_all: Sequence[Optional[Dict[str, Any]]],
+def _pdf_pch_marker(cx: float, cy: float, pch: int, r: float, col_hex: str) -> bytes:
+    """Render exact R pch=1..9 vector marker centered at (cx, cy) with radius r."""
+    stroke = pdf_rgb_stroke(col_hex)
+    if pch == 1:
+        # Open circle (4-segment Bezier)
+        k = 0.55228475 * r
+        return (
+            b"q " + stroke + b"0.9 w "
+            + f"{cx+r:.2f} {cy:.2f} m "
+              f"{cx+r:.2f} {cy+k:.2f} {cx+k:.2f} {cy+r:.2f} {cx:.2f} {cy+r:.2f} c "
+              f"{cx-k:.2f} {cy+r:.2f} {cx-r:.2f} {cy+k:.2f} {cx-r:.2f} {cy:.2f} c "
+              f"{cx-r:.2f} {cy-k:.2f} {cx-k:.2f} {cy-r:.2f} {cx:.2f} {cy-r:.2f} c "
+              f"{cx+k:.2f} {cy-r:.2f} {cx+r:.2f} {cy-k:.2f} {cx+r:.2f} {cy:.2f} c S Q\n".encode("ascii")
+        )
+    if pch == 2:
+        # Open triangle up
+        return (
+            b"q " + stroke + b"0.9 w "
+            + f"{cx:.2f} {cy+r*1.15:.2f} m {cx-r:.2f} {cy-r*0.85:.2f} l {cx+r:.2f} {cy-r*0.85:.2f} l h S Q\n".encode("ascii")
+        )
+    if pch == 3:
+        # Plus '+'
+        return (
+            b"q " + stroke + b"0.9 w "
+            + f"{cx-r:.2f} {cy:.2f} m {cx+r:.2f} {cy:.2f} l {cx:.2f} {cy-r:.2f} m {cx:.2f} {cy+r:.2f} l S Q\n".encode("ascii")
+        )
+    if pch == 4:
+        # Cross 'x'
+        d = r * 0.78
+        return (
+            b"q " + stroke + b"0.9 w "
+            + f"{cx-d:.2f} {cy-d:.2f} m {cx+d:.2f} {cy+d:.2f} l {cx-d:.2f} {cy+d:.2f} m {cx+d:.2f} {cy-d:.2f} l S Q\n".encode("ascii")
+        )
+    if pch == 5:
+        # Open diamond
+        d = r * 1.15
+        return (
+            b"q " + stroke + b"0.9 w "
+            + f"{cx:.2f} {cy+d:.2f} m {cx+d:.2f} {cy:.2f} l {cx:.2f} {cy-d:.2f} l {cx-d:.2f} {cy:.2f} l h S Q\n".encode("ascii")
+        )
+    if pch == 6:
+        # Open triangle down
+        return (
+            b"q " + stroke + b"0.9 w "
+            + f"{cx:.2f} {cy-r*1.15:.2f} m {cx-r:.2f} {cy+r*0.85:.2f} l {cx+r:.2f} {cy+r*0.85:.2f} l h S Q\n".encode("ascii")
+        )
+    if pch == 7:
+        # Open square with internal 'x' (exact R pch=7)
+        d = r * 0.85
+        return (
+            b"q " + stroke + b"0.85 w "
+            + f"{cx-d:.2f} {cy-d:.2f} {2*d:.2f} {2*d:.2f} re "
+              f"{cx-d:.2f} {cy-d:.2f} m {cx+d:.2f} {cy+d:.2f} l "
+              f"{cx-d:.2f} {cy+d:.2f} m {cx+d:.2f} {cy-d:.2f} l S Q\n".encode("ascii")
+        )
+    if pch == 8:
+        # Asterisk '*' (plus + cross, exact R pch=8)
+        d = r * 0.72
+        return (
+            b"q " + stroke + b"0.85 w "
+            + f"{cx-r:.2f} {cy:.2f} m {cx+r:.2f} {cy:.2f} l {cx:.2f} {cy-r:.2f} m {cx:.2f} {cy+r:.2f} l "
+              f"{cx-d:.2f} {cy-d:.2f} m {cx+d:.2f} {cy+d:.2f} l {cx-d:.2f} {cy+d:.2f} m {cx+d:.2f} {cy-d:.2f} l S Q\n".encode("ascii")
+        )
+    # pch == 9: Open diamond with internal '+' (exact R pch=9)
+    d = r * 1.15
+    return (
+        b"q " + stroke + b"0.85 w "
+        + f"{cx:.2f} {cy+d:.2f} m {cx+d:.2f} {cy:.2f} l {cx:.2f} {cy-d:.2f} l {cx-d:.2f} {cy:.2f} l h "
+          f"{cx-d:.2f} {cy:.2f} m {cx+d:.2f} {cy:.2f} l {cx:.2f} {cy-d:.2f} m {cx:.2f} {cy+d:.2f} l S Q\n".encode("ascii")
+    )
+
+
+# ---------------------------------------------------------------------------
+# Individual Page Renderers (return compressed PDF stream bytes)
+# ---------------------------------------------------------------------------
+def _render_boxplot_page(
     ke: np.ndarray,
+    stats_all: Sequence[Optional[Dict[str, Any]]],
     bp_outliers: Dict[str, List[Any]],
     facecolor: str,
     outlier_color: str,
     show_special_outliers: bool,
     ylabel: str,
     title: str,
-    grdcol: str,
-) -> None:
-    """Plot one group (up to 40-50 stations) of R-style QC boxplots."""
-    fig, ax = _new_square_fig()
-    valid_stats = []
-    valid_pos = []
+    grd_hex: str,
+    base_pt: float,
+    title_pt: float,
+) -> bytes:
+    x0, y0, x1, y1 = _BOX_STD
+    w, h = x1 - x0, y1 - y0
+    gsx = len(ke)
+    x_lo, x_hi = 0.2, float(gsx) + 0.8
+
+    # Gather Y bounds across boxes, whiskers, fliers, and special outliers
+    ymin_v, ymax_v = float('inf'), float('-inf')
+    for st_idx in ke:
+        st = stats_all[int(st_idx)]
+        if st is None:
+            continue
+        ymin_v = min(ymin_v, float(st['whislo']))
+        ymax_v = max(ymax_v, float(st['whishi']))
+        fl = st['fliers']
+        if fl is not None and len(fl) > 0:
+            ymin_v = min(ymin_v, float(np.min(fl)))
+            ymax_v = max(ymax_v, float(np.max(fl)))
+
+    special_xs, special_ys = [], []
+    if show_special_outliers and bp_outliers:
+        ke_map = {int(st_idx): pos for pos, st_idx in enumerate(ke, start=1)}
+        for g, val in zip(bp_outliers.get('group', []), bp_outliers.get('out', [])):
+            if int(g) in ke_map and np.isfinite(val):
+                fv = float(val)
+                special_xs.append(ke_map[int(g)])
+                special_ys.append(fv)
+                ymin_v = min(ymin_v, fv)
+                ymax_v = max(ymax_v, fv)
+
+    if not np.isfinite(ymin_v) or not np.isfinite(ymax_v):
+        ymin_v, ymax_v = 0.0, 1.0
+    y_lo, y_hi = _r_pad(ymin_v, ymax_v, 0.04)
+    yspan = max(1e-9, y_hi - y_lo)
+    xspan = x_hi - x_lo
+
+    def mx(xv: float) -> float:
+        return x0 + (xv - x_lo) * (w / xspan)
+
+    def my(yv: float) -> float:
+        return y0 + (yv - y_lo) * (h / yspan)
+
+    # Compute ticks & grid
+    rot_x = int(np.max(ke)) + 1 > 100
+    step_x = (2 if gsx > 32 else 1) if rot_x else (3 if gsx > 25 else 1)
+    x_ticks = [(mx(float(pos)), str(int(k) + 1) if (idx % step_x == 0) else '') for idx, (pos, k) in enumerate(zip(range(1, gsx + 1), ke))]
+    grid_x = [mx(float(pos)) for pos in range(1, gsx + 1, max(1, gsx // 4))]
+    y_ticks_raw = [v for v in _r_pretty(y_lo, y_hi, n=5) if y_lo <= v <= y_hi]
+    y_ticks = [(my(v), _fmt_num(v)) for v in y_ticks_raw]
+
+    parts = [
+        _pdf_dotted_grid(x0, y0, x1, y1, grid_x, [yp for yp, _ in y_ticks], grd_hex),
+        f"q {x0:.2f} {y0:.2f} {w:.2f} {h:.2f} re W n\n".encode("ascii"),
+    ]
+
+    # Boxes, dashed whiskers, caps, and thick medians
+    half_bw = 0.32 * (w / xspan)
+    cap_hw = 0.16 * (w / xspan)
+    flier_xs, flier_ys = [], []
+
+    # 1. Dashed whiskers
+    parts.append(b"q 0 0 0 RG 0.75 w [3 3] 0 d\n")
     for pos, st_idx in enumerate(ke, start=1):
         st = stats_all[int(st_idx)]
-        if st is not None:
-            valid_stats.append(st)
-            valid_pos.append(pos)
-
-    if valid_stats:
-        ax.bxp(
-            valid_stats,
-            positions=valid_pos,
-            widths=0.65,
-            patch_artist=True,
-            showfliers=True,
-            boxprops=dict(facecolor=facecolor, edgecolor='black', linewidth=0.75),
-            medianprops=dict(color='black', linewidth=2.2),
-            whiskerprops=dict(color='black', linestyle=(0, (3, 3)), linewidth=0.8),
-            capprops=dict(color='black', linewidth=0.8),
-            flierprops=dict(marker='s', markerfacecolor='black', markeredgecolor='black', markersize=3.0),
+        if st is None:
+            continue
+        cx = mx(float(pos))
+        parts.append(
+            f"{cx:.2f} {my(float(st['whislo'])):.2f} m {cx:.2f} {my(float(st['q1'])):.2f} l "
+            f"{cx:.2f} {my(float(st['q3'])):.2f} m {cx:.2f} {my(float(st['whishi'])):.2f} l\n".encode("ascii")
         )
+    parts.append(b"S Q\n")
 
-    if show_special_outliers and bp_outliers:
-        grp_arr = bp_outliers.get('group', [])
-        out_arr = bp_outliers.get('out', [])
-        if grp_arr:
-            ke_map = {int(st_idx): pos for pos, st_idx in enumerate(ke, start=1)}
-            xs, ys = [], []
-            for g, val in zip(grp_arr, out_arr):
-                if int(g) in ke_map and np.isfinite(val):
-                    xs.append(ke_map[int(g)])
-                    ys.append(float(val))
-            if xs:
-                ax.scatter(xs, ys, color=outlier_color, s=28, edgecolors='none', zorder=5)
+    # 2. Solid whisker caps
+    parts.append(b"q 0 0 0 RG 0.75 w [] 0 d\n")
+    for pos, st_idx in enumerate(ke, start=1):
+        st = stats_all[int(st_idx)]
+        if st is None:
+            continue
+        cx = mx(float(pos))
+        yw0, yw1 = my(float(st['whislo'])), my(float(st['whishi']))
+        parts.append(
+            f"{cx - cap_hw:.2f} {yw0:.2f} m {cx + cap_hw:.2f} {yw0:.2f} l "
+            f"{cx - cap_hw:.2f} {yw1:.2f} m {cx + cap_hw:.2f} {yw1:.2f} l\n".encode("ascii")
+        )
+    parts.append(b"S Q\n")
 
-    gsx = len(ke)
-    ax.set_xlim(0.2, gsx + 0.8)
-    # Match R axis(1, 1:gsx, ke, las=ifelse(max(ke)>100, 2, 1)) with clean non-overlapping labels
-    ax.set_xticks(range(1, gsx + 1))
-    if int(np.max(ke)) + 1 > 100:
-        # Thin labels only if > 32 stations in a vertical-label group would collide
-        step = 2 if gsx > 32 else 1
-        labels = [str(int(k) + 1) if (i % step == 0) else '' for i, k in enumerate(ke)]
-        ax.set_xticklabels(labels, rotation=90, fontsize=9.5)
-    else:
-        step = 3 if gsx > 25 else 1
-        labels = [str(int(k) + 1) if (i % step == 0) else '' for i, k in enumerate(ke)]
-        ax.set_xticklabels(labels, rotation=0)
+    # 3. Filled boxes
+    parts.append(b"q " + pdf_rgb_fill(facecolor) + b"0 0 0 RG 0.75 w [] 0 d\n")
+    for pos, st_idx in enumerate(ke, start=1):
+        st = stats_all[int(st_idx)]
+        if st is None:
+            continue
+        cx = mx(float(pos))
+        yq1, yq3 = my(float(st['q1'])), my(float(st['q3']))
+        parts.append(f"{cx - half_bw:.2f} {yq1:.2f} {2.0 * half_bw:.2f} {max(0.5, yq3 - yq1):.2f} re B\n".encode("ascii"))
+        fl = st['fliers']
+        if fl is not None and len(fl) > 0:
+            flier_xs.extend([cx] * len(fl))
+            flier_ys.extend([my(float(fv)) for fv in fl])
+    parts.append(b"Q\n")
 
-    ax.set_xlabel("Stations")
-    ax.set_ylabel(ylabel)
-    ax.set_title(title)
-    _apply_r_grid(ax, grdcol)
-    pdf.savefig(fig)
-    plt.close(fig)
+    # 4. Thick black medians
+    parts.append(b"q 0 0 0 RG 2.1 w [] 0 d\n")
+    for pos, st_idx in enumerate(ke, start=1):
+        st = stats_all[int(st_idx)]
+        if st is None:
+            continue
+        cx = mx(float(pos))
+        ym = my(float(st['med']))
+        parts.append(f"{cx - half_bw:.2f} {ym:.2f} m {cx + half_bw:.2f} {ym:.2f} l\n".encode("ascii"))
+    parts.append(b"S Q\n")
 
+    # 5. Regular 1.5*IQR fliers (black squares)
+    if flier_xs:
+        parts.append(b"q 0 0 0 rg\n")
+        parts.append(encode_filled_squares_bytes(np.asarray(flier_xs), np.asarray(flier_ys), 1.5))
+        parts.append(b"Q\n")
 
-def _plot_r_anomaly_series(
-    pdf: PdfPages,
-    x_dates,
-    sanom_col: np.ndarray,
-    nrefs_col: Optional[np.ndarray],
-    mindist_col: Optional[np.ndarray],
-    title: str,
-    lw: float,
-    grdcol: str,
-    cex: float,
-    markers: Sequence[Tuple[Any, str, str, float, str, str]],
-) -> None:
-    """
-    Plot an R climatol standardized-anomalies page (split or Stage 3 final),
-    including the lower log10(mindist)-5 (green4) and log10(nrefs)-5 (orange2)
-    curves and right-margin labels ('1', '10', '100', '(km)', 'min.d.', 'n.ref.').
+    # 6. Special QC outliers (red or cyan3 filled circles)
+    if special_xs:
+        sx_px = np.asarray([mx(float(p)) for p in special_xs], dtype=np.float64)
+        sy_px = np.asarray([my(float(v)) for v in special_ys], dtype=np.float64)
+        parts.append(b"q " + pdf_rgb_fill(outlier_color))
+        parts.append(encode_filled_circles_bytes(sx_px, sy_px, 2.8))
+        parts.append(b"Q\n")
 
-    markers entries: (x_dt, color, linestyle, text_y, text_str, text_color)
-    """
-    fig, ax = _new_square_fig(_ANOM_MARGINS)
-
-    valid = np.isfinite(sanom_col)
-    if np.any(valid):
-        ax.vlines(x_dates[valid], 0.0, sanom_col[valid], color=_C4, linewidth=lw, zorder=3)
-
-    ax.set_ylim(-5.4, 5.4)
-    ax.set_yticks([-4, -2, 0, 2, 4])
-    _apply_r_grid(ax, grdcol)
-    ax.axhline(-3.0, color=grdcol, linestyle=(0, (1, 3)), linewidth=0.75, zorder=1)
-    ax.axhline(-5.0, color=grdcol, linestyle=(0, (1, 3)), linewidth=0.75, zorder=1)
-
-    if nrefs_col is not None and len(nrefs_col) == len(x_dates):
-        with np.errstate(divide='ignore', invalid='ignore'):
-            ynr = np.where(np.isfinite(nrefs_col) & (nrefs_col > 0.0), np.log10(nrefs_col) - 5.0, np.nan)
-        ax.plot(x_dates, ynr, color=_C7, linewidth=0.95, zorder=4)
-
-    if mindist_col is not None and len(mindist_col) == len(x_dates):
-        with np.errstate(divide='ignore', invalid='ignore'):
-            ymd = np.where(np.isfinite(mindist_col) & (mindist_col > 0.0), np.log10(mindist_col) - 5.0, np.nan)
-        ax.plot(x_dates, ymd, color=_C3, linewidth=0.95, zorder=4)
-
-    # Right-margin diagnostic labels (clihomog.R lines 2407-2412 & 2529-2534)
-    lbl_fs = 10.0 * float(cex)
-    y_trans = ax.get_yaxis_transform()
-    ax.text(1.012, -5.0, '1', transform=y_trans, color=_C3, fontsize=lbl_fs, ha='left', va='center', clip_on=False)
-    ax.text(1.012, -4.0, '10', transform=y_trans, color=_C3, fontsize=lbl_fs, ha='left', va='center', clip_on=False)
-    ax.text(1.012, -3.0, '100', transform=y_trans, color=_C3, fontsize=lbl_fs, ha='left', va='center', clip_on=False)
-    ax.text(1.012, -2.0, '(km)', transform=y_trans, color=_C3, fontsize=lbl_fs, ha='left', va='center', clip_on=False)
-    ax.text(1.006, -5.42, 'min.d.', transform=y_trans, color=_C3, fontsize=lbl_fs * 0.95, ha='left', va='center', clip_on=False)
-    ax.text(1.006, -5.85, 'n.ref.', transform=y_trans, color=_C7, fontsize=lbl_fs * 0.95, ha='left', va='center', clip_on=False)
-
-    score_fs = 10.5 * float(cex)
-    for x_dt, col, ls, ty, tstr, tcol in markers:
-        ax.plot([x_dt, x_dt], [-5.0, 4.8], color=col, linestyle=ls, linewidth=0.95, zorder=5)
-        ax.text(x_dt, ty, tstr, color=tcol, fontsize=score_fs, ha='center', va='center', zorder=6, clip_on=False)
-
-    ax.set_xlabel("Time")
-    ax.set_ylabel("Standardized anomalies (observed \u2212 computed)")
-    ax.set_title(title)
-    pdf.savefig(fig)
-    plt.close(fig)
+    parts.append(b"Q\n")  # end clip
+    parts.append(_pdf_box_frame(x0, y0, x1, y1))
+    parts.append(_pdf_x_ticks(x_ticks, y0, 9.5 if rot_x else base_pt * 0.94, rotate_90=rot_x))
+    parts.append(_pdf_y_ticks(y_ticks, x0, base_pt * 0.94))
+    parts.append(pdf_text_cmd(0.5 * (x0 + x1), 22.0, "Stations", base_pt, ha='center', va='baseline'))
+    parts.append(pdf_text_cmd(20.0, 0.5 * (y0 + y1), ylabel, base_pt, ha='center', va='center', rotate_90=True))
+    parts.append(pdf_multiline_text(0.5 * (x0 + x1), y1 + 26.0, title, title_pt, bold=True, ha='center', va='center'))
+    return zlib.compress(b"".join(parts), level=_COMPRESS_LEVEL)
 
 
-def _plot_r_hist(
-    pdf: PdfPages,
+def _render_runlen_page(
+    ke: np.ndarray,
+    rlenu: Sequence[np.ndarray],
+    rleth: Sequence[int],
+    rlenx: Sequence[int],
+    snout: Sequence[int],
+    metad: bool,
+    nm: int,
+    varcli: str,
+    grd_hex: str,
+    base_pt: float,
+    title_pt: float,
+) -> bytes:
+    x0, y0, x1, y1 = _BOX_STD
+    w, h = x1 - x0, y1 - y0
+    ylim_top = max(10, max(int(rlenx[int(idx)]) for idx in ke))
+    x_lo, x_hi = _r_pad(float(np.min(ke) + 1), float(np.max(ke) + 1), 0.04)
+    y_lo, y_hi = _r_pad(1.0, float(ylim_top), 0.04)
+    xspan, yspan = max(1e-9, x_hi - x_lo), max(1e-9, y_hi - y_lo)
+
+    def mx(v: float) -> float:
+        return x0 + (v - x_lo) * (w / xspan)
+
+    def my(v: float) -> float:
+        return y0 + (v - y_lo) * (h / yspan)
+
+    xs_b, ys_b, xs_r, ys_r = [], [], [], []
+    for k in ke:
+        ki = int(k)
+        st_num = float(ki + 1)
+        is_ex = int(snout[ki]) > 0
+        th = int(rleth[ki])
+        for val in rlenu[ki]:
+            iv = int(val)
+            if is_ex and not (metad and nm < 1) and iv > th:
+                xs_r.append(mx(st_num))
+                ys_r.append(my(float(iv)))
+            else:
+                xs_b.append(mx(st_num))
+                ys_b.append(my(float(iv)))
+
+    x_ticks = [(mx(v), _fmt_num(v)) for v in _r_pretty(x_lo, x_hi, n=5) if x_lo <= v <= x_hi]
+    y_ticks = [(my(v), _fmt_num(v)) for v in _r_pretty(y_lo, y_hi, n=5) if y_lo <= v <= y_hi]
+    rot_x = int(np.max(ke)) + 1 > 100
+
+    parts = [
+        _pdf_dotted_grid(x0, y0, x1, y1, [xp for xp, _ in x_ticks], [yp for yp, _ in y_ticks], grd_hex),
+        f"q {x0:.2f} {y0:.2f} {w:.2f} {h:.2f} re W n\n".encode("ascii"),
+    ]
+    if xs_b:
+        parts.append(b"q " + pdf_rgb_fill(_C4) + encode_filled_circles_bytes(np.asarray(xs_b), np.asarray(ys_b), 2.6) + b"Q\n")
+    if xs_r:
+        parts.append(b"q " + pdf_rgb_fill(_C2) + encode_filled_circles_bytes(np.asarray(xs_r), np.asarray(ys_r), 2.6) + b"Q\n")
+    parts.append(b"Q\n")
+    parts.append(_pdf_box_frame(x0, y0, x1, y1))
+    parts.append(_pdf_x_ticks(x_ticks, y0, base_pt * 0.94, rotate_90=rot_x))
+    parts.append(_pdf_y_ticks(y_ticks, x0, base_pt * 0.94))
+    parts.append(pdf_text_cmd(0.5 * (x0 + x1), 22.0, "Stations", base_pt, ha='center', va='baseline'))
+    parts.append(pdf_text_cmd(20.0, 0.5 * (y0 + y1), "No. of identical consecutive values", base_pt, ha='center', va='center', rotate_90=True))
+    parts.append(pdf_text_cmd(0.5 * (x0 + x1), y1 + 26.0, f"{varcli} run lengths", title_pt, bold=True, ha='center', va='center'))
+    return zlib.compress(b"".join(parts), level=_COMPRESS_LEVEL)
+
+
+def _render_open_hist_page(
     vals: np.ndarray,
     color: str,
     xlabel: str,
     ylabel: str,
     title: str,
+    base_pt: float,
+    title_pt: float,
     breaks: Optional[np.ndarray] = None,
     nbins: int = 20,
-) -> None:
-    """Plot an open-axes base-R hist() figure on a 7x7 square page."""
+) -> Optional[bytes]:
     clean = vals[np.isfinite(vals)]
     if clean.size == 0:
-        return
+        return None
     if breaks is None:
         breaks = _r_hist_breaks(clean, nbins=nbins)
     counts = _r_hist_counts(clean, breaks)
-    widths = np.diff(breaks)
-    fig, ax = _new_square_fig()
-    ax.bar(breaks[:-1], counts, width=widths, align='edge', color=color, edgecolor='black', linewidth=0.75)
-    _apply_open_r_axes(ax, show_bottom=True)
-    ax.set_xlim(*_r_pad(float(breaks[0]), float(breaks[-1]), 0.04))
+    x0, y0, x1, y1 = _BOX_STD
+    w, h = x1 - x0, y1 - y0
+    x_lo, x_hi = _r_pad(float(breaks[0]), float(breaks[-1]), 0.03)
     ymax = max(1.0, float(np.max(counts)))
-    ax.set_ylim(0.0, ymax * 1.04)
-    ax.yaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel(ylabel)
-    ax.set_title(title)
-    pdf.savefig(fig)
-    plt.close(fig)
+    y_lo, y_hi = 0.0, ymax * 1.04
+    xspan = max(1e-9, x_hi - x_lo)
+
+    def mx(v: float) -> float:
+        return x0 + (v - x_lo) * (w / xspan)
+
+    def my(v: float) -> float:
+        return y0 + (v - y_lo) * (h / y_hi)
+
+    parts = [b"q " + pdf_rgb_fill(color) + b"0 0 0 RG 0.75 w [] 0 d\n"]
+    for i in range(len(counts)):
+        bx0 = mx(float(breaks[i]))
+        bx1 = mx(float(breaks[i + 1]))
+        bh = my(float(counts[i])) - y0
+        if counts[i] > 0:
+            parts.append(f"{bx0:.2f} {y0:.2f} {bx1 - bx0:.2f} {bh:.2f} re B\n".encode("ascii"))
+        else:
+            parts.append(f"{bx0:.2f} {y0:.2f} m {bx1:.2f} {y0:.2f} l S\n".encode("ascii"))
+    parts.append(b"Q\n")
+
+    # Open base-R left + bottom axes
+    parts.append(_pdf_open_axes_lines(x0, y0, x1, y1, show_bottom=True))
+    x_ticks = [(mx(v), _fmt_num(v)) for v in _r_pretty(float(breaks[0]), float(breaks[-1]), n=5) if breaks[0] - 1e-9 <= v <= breaks[-1] + 1e-9]
+    y_ticks_raw = [v for v in _r_pretty(0.0, ymax, n=5) if 0.0 <= v <= y_hi and abs(v - round(v)) < 1e-6]
+    y_ticks = [(my(v), _fmt_num(v)) for v in y_ticks_raw]
+    parts.append(_pdf_x_ticks(x_ticks, y0 - 4.0, base_pt * 0.94))
+    parts.append(_pdf_y_ticks(y_ticks, x0 - 4.0, base_pt * 0.94))
+    parts.append(pdf_text_cmd(0.5 * (x0 + x1), 22.0, xlabel, base_pt, ha='center', va='baseline'))
+    parts.append(pdf_text_cmd(20.0, 0.5 * (y0 + y1), ylabel, base_pt, ha='center', va='center', rotate_90=True))
+    parts.append(pdf_text_cmd(0.5 * (x0 + x1), y1 + 26.0, title, title_pt, bold=True, ha='center', va='center'))
+    return zlib.compress(b"".join(parts), level=_COMPRESS_LEVEL)
 
 
+def _render_log_barplot_page(
+    breaks: np.ndarray,
+    layers: Sequence[Tuple[np.ndarray, str]],
+    xlabel: str,
+    title: str,
+    base_pt: float,
+    title_pt: float,
+    label_edges: bool,
+) -> bytes:
+    """Render R barplot(..., log='y', space=0, ylim=c(0.9, max*2)) with 1-3 overlaid layers."""
+    x0, y0, x1, y1 = _BOX_STD
+    w, h = x1 - x0, y1 - y0
+    max_cnt = max(1.0, float(np.max(layers[0][0])))
+    log_lo = math.log10(0.9)
+    log_hi = math.log10(max_cnt * 2.0)
+    log_span = max(1e-9, log_hi - log_lo)
+    x_lo, x_hi = _r_pad(float(breaks[0]), float(breaks[-1]), 0.02)
+    xspan = max(1e-9, x_hi - x_lo)
+
+    def mx(v: float) -> float:
+        return x0 + (v - x_lo) * (w / xspan)
+
+    def my_log(cnt: float) -> float:
+        return y0 + (math.log10(max(0.9, cnt)) - log_lo) * (h / log_span)
+
+    parts: List[bytes] = []
+    for counts, col_hex in layers:
+        if counts.size == 0 or int(np.max(counts)) == 0:
+            continue
+        parts.append(b"q " + pdf_rgb_fill(col_hex) + b"0 0 0 RG 0.7 w [] 0 d\n")
+        for i in range(len(counts)):
+            if counts[i] <= 0:
+                continue
+            bx0 = mx(float(breaks[i]))
+            bx1 = mx(float(breaks[i + 1]))
+            by1 = my_log(float(counts[i]))
+            parts.append(f"{bx0:.2f} {y0:.2f} {bx1 - bx0:.2f} {max(0.5, by1 - y0):.2f} re B\n".encode("ascii"))
+        parts.append(b"Q\n")
+
+    # Left log spine from 1e+00 up to highest decade <= max_cnt*2
+    max_exp = int(math.floor(log_hi))
+    y_ticks = [(my_log(10.0 ** e), _fmt_log_tick(e)) for e in range(0, max_exp + 1)]
+    spine_y0 = y_ticks[0][0] if y_ticks else y0
+    spine_y1 = y_ticks[-1][0] if y_ticks else y1
+    parts.append(f"q 0 0 0 RG 0.75 w [] 0 d {x0 - 4.0:.2f} {spine_y0:.2f} m {x0 - 4.0:.2f} {spine_y1:.2f} l S Q\n".encode("ascii"))
+    parts.append(_pdf_y_ticks(y_ticks, x0 - 4.0, base_pt * 0.90))
+
+    if label_edges:
+        # Standardized anomalies histogram: ticks at every break edge with thinned labels
+        parts.append(f"q 0 0 0 RG 0.75 w [] 0 d {mx(float(breaks[0])):.2f} {y0 - 4.0:.2f} m {mx(float(breaks[-1])):.2f} {y0 - 4.0:.2f} l S Q\n".encode("ascii"))
+        step_x = max(1, int(math.ceil(len(breaks) / 13.0)))
+        x_ticks = [
+            (mx(float(v)), _fmt_num(float(v)) if (i % step_x == 0 or i == len(breaks) - 1) else '')
+            for i, v in enumerate(breaks)
+        ]
+        parts.append(_pdf_x_ticks(x_ticks, y0 - 4.0, base_pt * 0.92))
+    else:
+        # Histogram of all data: midpoint labels below bars without bottom spine
+        mids = 0.5 * (breaks[:-1] + breaks[1:])
+        step_m = max(1, int(math.ceil(len(mids) / 12.0)))
+        for idx_m in range(0, len(mids), step_m):
+            parts.append(
+                pdf_text_cmd(mx(float(mids[idx_m])), y0 - 16.0, _fmt_num(float(mids[idx_m])), base_pt * 0.92, ha='center', va='baseline')
+            )
+
+    parts.append(pdf_text_cmd(0.5 * (x0 + x1), 22.0, xlabel, base_pt, ha='center', va='baseline'))
+    parts.append(pdf_text_cmd(15.0, 0.5 * (y0 + y1), "Frequency", base_pt, ha='center', va='center', rotate_90=True))
+    parts.append(pdf_text_cmd(0.5 * (x0 + x1), y1 + 26.0, title, title_pt, bold=True, ha='center', va='center'))
+    return zlib.compress(b"".join(parts), level=_COMPRESS_LEVEL)
+
+
+def _build_anomaly_static_bg(
+    time_ticks: Sequence[Tuple[float, str]],
+    grd_hex: str,
+    base_pt: float,
+    cex: float,
+) -> bytes:
+    """Precompute the static frame, dotted grid, Y ticks, time ticks, and right-margin labels once."""
+    x0, y0, x1, y1 = _BOX_ANOM
+    h = y1 - y0
+    y_lo, y_hi = -5.4, 5.4
+    y_scale = h / (y_hi - y_lo)
+
+    def my(v: float) -> float:
+        return y0 + (v - y_lo) * y_scale
+
+    y_tick_vals = (-4.0, -2.0, 0.0, 2.0, 4.0)
+    y_ticks = [(my(v), _fmt_num(v)) for v in y_tick_vals]
+    grid_ys = [my(v) for v in (-5.0, -4.0, -3.0, -2.0, 0.0, 2.0, 4.0)]
+
+    lbl_fs = 10.0 * float(cex)
+    rx = x1 + 4.5
+    parts = [
+        _pdf_dotted_grid(x0, y0, x1, y1, [xp for xp, _ in time_ticks], grid_ys, grd_hex),
+        _pdf_box_frame(x0, y0, x1, y1),
+        _pdf_x_ticks(time_ticks, y0, base_pt * 0.94),
+        _pdf_y_ticks(y_ticks, x0, base_pt * 0.94),
+        pdf_text_cmd(0.5 * (x0 + x1), 22.0, "Time", base_pt, ha='center', va='baseline'),
+        pdf_text_cmd(20.0, 0.5 * (y0 + y1), "Standardized anomalies (observed \u2212 computed)", base_pt, ha='center', va='center', rotate_90=True),
+        # Right-margin min.d. & n.ref. diagnostic labels (clihomog.R L2407-2412)
+        pdf_text_cmd(rx, my(-5.0), "1", lbl_fs, ha='left', va='center', color=_C3),
+        pdf_text_cmd(rx, my(-4.0), "10", lbl_fs, ha='left', va='center', color=_C3),
+        pdf_text_cmd(rx, my(-3.0), "100", lbl_fs, ha='left', va='center', color=_C3),
+        pdf_text_cmd(rx, my(-2.0), "(km)", lbl_fs, ha='left', va='center', color=_C3),
+        pdf_text_cmd(rx - 1.5, my(-5.42), "min.d.", lbl_fs * 0.94, ha='left', va='center', color=_C3),
+        pdf_text_cmd(rx - 1.5, my(-5.85), "n.ref.", lbl_fs * 0.94, ha='left', va='center', color=_C7),
+    ]
+    return b"".join(parts)
+
+
+def _render_anomaly_page_compressed(
+    static_bg: bytes,
+    xs_px: np.ndarray,
+    sanom_col: np.ndarray,
+    nrefs_col: Optional[np.ndarray],
+    mindist_col: Optional[np.ndarray],
+    title: str,
+    lw: float,
+    title_pt: float,
+    score_fs: float,
+    markers: Sequence[Tuple[float, str, bytes, float, str, str]],
+) -> bytes:
+    """
+    Fast thread-safe anomaly page renderer (Numba nogil=True + zlib).
+    markers: (x_px, col_hex, dash_pdf_bytes, text_y_val, text_str, text_col_hex)
+    """
+    x0, y0, x1, y1 = _BOX_ANOM
+    w, h = x1 - x0, y1 - y0
+    y_lo, y_hi = -5.4, 5.4
+    y_scale = h / (y_hi - y_lo)
+    y_zero = y0 + (0.0 - y_lo) * y_scale
+
+    def my(v: float) -> float:
+        return y0 + (v - y_lo) * y_scale
+
+    parts = [
+        static_bg,
+        f"q {x0:.2f} {y0:.2f} {w:.2f} {h:.2f} re W n\n".encode("ascii"),
+    ]
+
+    # 1. Blue vertical anomaly spikes (Numba nogil)
+    v_bytes = encode_vlines_bytes(xs_px, np.ascontiguousarray(sanom_col, dtype=np.float64), y_zero, y_scale, y0, y1)
+    if v_bytes:
+        parts.append(b"q " + pdf_rgb_stroke(_C4) + f"{lw:.2f} w [] 0 d\n".encode("ascii") + v_bytes + b"Q\n")
+
+    # 2. nrefs orange2 curve (Numba nogil, lossless horizontal run collapsing)
+    if nrefs_col is not None and nrefs_col.shape[0] == xs_px.shape[0]:
+        nr_bytes = encode_polyline_bytes(xs_px, np.ascontiguousarray(nrefs_col, dtype=np.float64), y0, y_lo, y_scale, True)
+        if nr_bytes:
+            parts.append(b"q " + pdf_rgb_stroke(_C7) + b"0.95 w [] 0 d\n" + nr_bytes + b"Q\n")
+
+    # 3. mindist green4 curve (Numba nogil)
+    if mindist_col is not None and mindist_col.shape[0] == xs_px.shape[0]:
+        md_bytes = encode_polyline_bytes(xs_px, np.ascontiguousarray(mindist_col, dtype=np.float64), y0, y_lo, y_scale, True)
+        if md_bytes:
+            parts.append(b"q " + pdf_rgb_stroke(_C3) + b"0.95 w [] 0 d\n" + md_bytes + b"Q\n")
+
+    # 4. Break / SNHT vertical indicator lines
+    y_m5 = my(-5.0)
+    y_p48 = my(4.8)
+    for x_mk, col_mk, dash_b, _ty, _tstr, _tcol in markers:
+        parts.append(
+            b"q " + pdf_rgb_stroke(col_mk) + b"0.95 w " + dash_b + b" d "
+            + f"{x_mk:.2f} {y_m5:.2f} m {x_mk:.2f} {y_p48:.2f} l S Q\n".encode("ascii")
+        )
+
+    parts.append(b"Q\n")  # end clip
+
+    # 5. Score labels (outside clip so y=5.02 / -5.2 are never clipped)
+    for x_mk, _col, _dash, ty_val, tstr, tcol in markers:
+        parts.append(pdf_text_cmd(x_mk, my(ty_val), tstr, score_fs, ha='center', va='center', color=tcol))
+
+    # 6. Bold 2-line title
+    parts.append(pdf_multiline_text(0.5 * (x0 + x1), y1 + 31.0, title, title_pt, bold=True, ha='center', va='center', linespacing=1.18))
+    return zlib.compress(b"".join(parts), level=_COMPRESS_LEVEL)
+
+
+def _render_final_adj_corr_page(
+    st_idx: int,
+    wi: Sequence[int],
+    xs_px: np.ndarray,
+    time_ticks: Sequence[Tuple[float, str]],
+    dat_q: np.ndarray,
+    dah: np.ndarray,
+    w_flt: int,
+    scale_flt: float,
+    std: int,
+    ylabd: str,
+    ylab_c: str,
+    title: str,
+    grd_hex: str,
+    base_pt: float,
+    title_pt: float,
+) -> bytes:
+    """Fast thread-safe 50/50 stacked Adjusted Series + Applied Corrections renderer."""
+    x0, y_mid, x1, y_top = _BOX_FINAL_TOP
+    _, y_bot, _, _ = _BOX_FINAL_BOT
+    w = x1 - x0
+    h_top = y_top - y_mid
+    h_bot = y_mid - y_bot
+    palette = _COLORES2[1:16]
+
+    yo = dat_q[:, st_idx]
+    yo_f = _centered_moving_filter(yo, w_flt) * scale_flt
+    y_sub = dah[:, wi]
+    yf_mat = _centered_moving_filter(y_sub, w_flt) * scale_flt
+
+    # Top panel Y limits
+    yf_fin = yf_mat[np.isfinite(yf_mat)]
+    if yf_fin.size > 0:
+        y1_lo_r = float(math.floor(float(np.min(yf_fin))))
+        y1_hi_r = float(math.ceil(float(np.max(yf_fin))))
+    else:
+        y1_lo_r, y1_hi_r = 0.0, 1.0
+    y1_lo, y1_hi = _r_pad(y1_lo_r, y1_hi_r, 0.04)
+    y1_scale = h_top / max(1e-9, y1_hi - y1_lo)
+
+    # Bottom panel corrections & Y limits (exact clihomog.R L2602-2611)
+    if std == 2:
+        yo_nz = np.where(yo == 0.0, np.nan, yo)[:, None]
+        y_nz = np.where(y_sub == 0.0, np.nan, y_sub)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            yd_mat = y_nz / yo_nz
+    else:
+        yd_mat = y_sub - yo[:, None]
+
+    yd_fin = yd_mat[np.isfinite(yd_mat)]
+    if yd_fin.size > 0:
+        y2_lo_r = float(math.floor(float(np.min(yd_fin))))
+        y2_hi_r = float(math.ceil(float(np.max(yd_fin))))
+    else:
+        y2_lo_r, y2_hi_r = (0.0, 2.0) if std == 2 else (-1.0, 1.0)
+    if std == 2 and y2_hi_r <= 2.0:
+        y2_lo_r, y2_hi_r = 0.0, 2.0
+    if std != 2 and y2_lo_r >= -1.0 and y2_hi_r <= 1.0:
+        y2_lo_r, y2_hi_r = -1.0, 1.0
+    y2_lo, y2_hi = _r_pad(y2_lo_r, y2_hi_r, 0.04)
+    y2_scale = h_bot / max(1e-9, y2_hi - y2_lo)
+
+    t1_vals = [v for v in _r_pretty(y1_lo_r, y1_hi_r, n=4) if y1_lo <= v <= y1_hi]
+    t2_vals = [v for v in _r_pretty(y2_lo_r, y2_hi_r, n=4) if y2_lo <= v <= y2_hi]
+    y1_ticks = [(y_mid + (v - y1_lo) * y1_scale, _fmt_num(v)) for v in t1_vals]
+    y2_ticks = [(y_bot + (v - y2_lo) * y2_scale, _fmt_num(v)) for v in t2_vals]
+    x_grid = [xp for xp, _ in time_ticks]
+
+    parts = [
+        # Top grid + clipped curves (homogenized first, black original ON TOP)
+        _pdf_dotted_grid(x0, y_mid, x1, y_top, x_grid, [yp for yp, _ in y1_ticks], grd_hex),
+        f"q {x0:.2f} {y_mid:.2f} {w:.2f} {h_top:.2f} re W n\n".encode("ascii"),
+    ]
+    for j_pos in range(len(wi)):
+        col_j = palette[j_pos % len(palette)]
+        pb = encode_polyline_bytes(xs_px, np.ascontiguousarray(yf_mat[:, j_pos], dtype=np.float64), y_mid, y1_lo, y1_scale, False)
+        if pb:
+            parts.append(b"q " + pdf_rgb_stroke(col_j) + b"0.9 w [] 0 d\n" + pb + b"Q\n")
+    pb_o = encode_polyline_bytes(xs_px, np.ascontiguousarray(yo_f, dtype=np.float64), y_mid, y1_lo, y1_scale, False)
+    if pb_o:
+        parts.append(b"q 0 0 0 RG 0.95 w [] 0 d\n" + pb_o + b"Q\n")
+    parts.append(b"Q\n")
+
+    # Bottom grid + clipped correction curves
+    parts.append(_pdf_dotted_grid(x0, y_bot, x1, y_mid, x_grid, [yp for yp, _ in y2_ticks], grd_hex))
+    parts.append(f"q {x0:.2f} {y_bot:.2f} {w:.2f} {h_bot:.2f} re W n\n".encode("ascii"))
+    for j_pos in range(len(wi)):
+        col_j = palette[j_pos % len(palette)]
+        pb_d = encode_polyline_bytes(xs_px, np.ascontiguousarray(yd_mat[:, j_pos], dtype=np.float64), y_bot, y2_lo, y2_scale, False)
+        if pb_d:
+            parts.append(b"q " + pdf_rgb_stroke(col_j) + b"0.9 w [] 0 d\n" + pb_d + b"Q\n")
+    parts.append(b"Q\n")
+
+    # Frames, ticks, axis labels, and bold title
+    parts.append(_pdf_box_frame(x0, y_mid, x1, y_top))
+    parts.append(_pdf_box_frame(x0, y_bot, x1, y_mid))
+    parts.append(_pdf_y_ticks(y1_ticks, x0, base_pt * 0.92))
+    parts.append(_pdf_y_ticks(y2_ticks, x0, base_pt * 0.92))
+    parts.append(_pdf_x_ticks(time_ticks, y_bot, base_pt * 0.94))
+    parts.append(pdf_text_cmd(0.5 * (x0 + x1), 22.0, "Time", base_pt, ha='center', va='baseline'))
+    parts.append(pdf_text_cmd(18.0, 0.5 * (y_mid + y_top), ylabd, base_pt, ha='center', va='center', rotate_90=True))
+    parts.append(pdf_text_cmd(18.0, 0.5 * (y_bot + y_mid), ylab_c, base_pt, ha='center', va='center', rotate_90=True))
+    parts.append(pdf_multiline_text(0.5 * (x0 + x1), y_top + 31.0, title, title_pt, bold=True, ha='center', va='center', linespacing=1.18))
+    return zlib.compress(b"".join(parts), level=_COMPRESS_LEVEL)
+
+
+# ---------------------------------------------------------------------------
+# Main Public PDF Generator Entry Point
+# ---------------------------------------------------------------------------
 def generate_pdf(
     fbas: str,
     dat_o: Optional[np.ndarray],
@@ -559,40 +1102,58 @@ def generate_pdf(
     only_qc: bool = False,
     expl: bool = False,
     verb: bool = True,
+    n_threads: int = 1,
+    executor: Optional[ThreadPoolExecutor] = None,
 ) -> Optional[str]:
     """
-    Generate diagnostic PDF matching R climatol 4.5-0 page structure, data layers,
-    typography, colors, and layout.
+    Generate diagnostic PDF matching R climatol 4.5-0 using native streaming
+    PDF 1.4 + Numba (nogil=True) vector encoders + multithreaded zlib compression.
     """
+    warmup_pdf_kernels()
+    n_threads = max(1, int(n_threads))
     grd_hex = _parse_r_color(grdcol, '#666666')
     map_hex = _parse_r_color(mapcol, '#666666')
     pdf_file = f"{fbas}.pdf"
     if verb:
         print(f"\n Generating diagnostic graphics: {pdf_file}")
 
+    base_pt = 11.5 * float(cex)
+    title_pt = 13.5 * float(cex)
+    score_fs = 10.5 * float(cex)
     unit_suffix = f" ({uni})" if uni else ""
-    x_dates = np.asarray(x.to_pydatetime() if hasattr(x, 'to_pydatetime') else x)
-    lw_anom = 2.4 if nd < 100 else (1.5 if nd < 300 else 0.75)
 
-    # Color for QC outliers: cyan3 if daily/subdaily metad=True (not deleted), else red
+    x_dates = list(x.to_pydatetime()) if hasattr(x, 'to_pydatetime') else list(x)
+    t_vals, is_date = _dates_to_ordinals(x_dates)
+    xs_std, ticks_std = _compute_time_axis(t_vals, is_date, _BOX_STD[0], _BOX_STD[2])
+    xs_anom, ticks_anom = _compute_time_axis(t_vals, is_date, _BOX_ANOM[0], _BOX_ANOM[2])
+    lw_anom = 2.4 if nd < 100 else (1.5 if nd < 300 else 0.75)
     qc_out_col = _C5 if (metad and nm < 1) else _C2
-    pdf_meta = {'Title': 'homogen() graphics output', 'Creator': 'PyClimatol 4.5-0'}
-    fignums_before = set(plt.get_fignums())
+
+    own_exec = (executor is None) and (n_threads > 1)
+    pool = ThreadPoolExecutor(max_workers=n_threads) if own_exec else executor
 
     try:
-        with plt.rc_context(_r_style_rcparams(cex=cex)), PdfPages(pdf_file, metadata=pdf_meta) as pdf:
+        with StreamingPDFWriter(
+            pdf_file,
+            width_pt=_PAGE_W,
+            height_pt=_PAGE_H,
+            title="homogen() graphics output",
+            creator="PyClimatol 4.5-0",
+            compress_level=_COMPRESS_LEVEL,
+        ) as writer:
             # 1. Cover Page (clihomog.R L1441-1443)
-            _save_text_page(
-                pdf,
-                top_text="CLIMATOL 4.5\u22120",
-                bottom_text=f"Homogenization\ngraphic output of\n{varcli}\n{anyi}\u2212{anyf}",
-                top_size=40.0,
-                bottom_size=30.0,
-                top_y=0.4,
-                bottom_y=-0.45,
+            writer.add_page_compressed(
+                _build_text_page_compressed(
+                    top_text="CLIMATOL 4.5\u22120",
+                    bottom_text=f"Homogenization\ngraphic output of\n{varcli}\n{anyi}\u2212{anyf}",
+                    top_size=40.0,
+                    bottom_size=30.0,
+                    top_y_norm=0.35,
+                    bottom_y_norm=-0.38,
+                )
             )
 
-            # 2. QC Boxplots & Run Lengths (clihomog.R L1528-1679)
+            # 2. QC Boxplots & Run Lengths (parallel batched)
             gs = 40
             groups = [np.arange(k, min(k + gs, nei)) for k in range(0, nei, gs)]
             if len(groups) > 1 and len(groups[-1]) <= 10:
@@ -602,202 +1163,144 @@ def generate_pdf(
             qc_dict = qc_info or {}
             skewed = bool(qc_dict.get('skewed', False))
 
-            # 2a. Boxplots of raw data (pre-deletion dat.0)
+            # 2a. Raw data boxplots
             qc_box_data = qc_dict.get('qc_box_data')
             if qc_box_data is None:
                 src_raw = dat_o if dat_o is not None else dat_q
                 qc_box_data = [_r_boxplot_stats_fallback(src_raw[:, idx], coef=1.5) for idx in range(nei)]
             bp_data = qc_dict.get('bp_data', {'group': [], 'out': []})
-            for ke in groups:
-                _plot_r_boxplot_group(
-                    pdf=pdf,
-                    stats_all=qc_box_data,
-                    ke=ke,
-                    bp_outliers=bp_data,
-                    facecolor=_C5,
-                    outlier_color=qc_out_col,
-                    show_special_outliers=True,
-                    ylabel=uni if uni else "Values",
-                    title=f"{varcli} data",
-                    grdcol=grd_hex,
-                )
+            writer.add_pages_parallel(
+                groups,
+                lambda ke: _render_boxplot_page(
+                    ke, qc_box_data, bp_data, _C5, qc_out_col, True,
+                    uni if uni else "Values", f"{varcli} data", grd_hex, base_pt, title_pt,
+                ),
+                n_threads=n_threads,
+                executor=pool,
+            )
 
-            # 2b. Boxplots of second differences (pre-spike-deletion daf)
+            # 2b. Second differences boxplots
             qc_box_sdif = qc_dict.get('qc_box_sdif')
             if qc_box_sdif is None:
                 daf_fb = np.diff(np.diff(dat_q, axis=0), axis=0)
                 qc_box_sdif = [_r_boxplot_stats_fallback(daf_fb[:, idx], coef=1.5) for idx in range(nei)]
             bp_sdif = qc_dict.get('bp_sdif', {'group': [], 'out': []})
-            for ke in groups:
-                _plot_r_boxplot_group(
-                    pdf=pdf,
-                    stats_all=qc_box_sdif,
-                    ke=ke,
-                    bp_outliers=bp_sdif,
-                    facecolor=_SDIF_FILL,
-                    outlier_color=qc_out_col,
-                    show_special_outliers=(not skewed),
-                    ylabel=f"Increments{unit_suffix}",
-                    title=f"{varcli} second differences",
-                    grdcol=grd_hex,
-                )
+            writer.add_pages_parallel(
+                groups,
+                lambda ke: _render_boxplot_page(
+                    ke, qc_box_sdif, bp_sdif, _SDIF_FILL, qc_out_col, (not skewed),
+                    f"Increments{unit_suffix}", f"{varcli} second differences", grd_hex, base_pt, title_pt,
+                ),
+                n_threads=n_threads,
+                executor=pool,
+            )
 
-            # 2c. Run lengths plot (clihomog.R L1661-1679)
+            # 2c. Run lengths
             if 'rlenu' in qc_dict:
                 rlenu = qc_dict['rlenu']
                 rleth = qc_dict['rleth']
                 rlenx = qc_dict['rlenx']
                 snout = qc_dict['snout']
-                for ke in groups:
-                    fig, ax = _new_square_fig()
-                    ylim_top = max(10, max(int(rlenx[idx]) for idx in ke))
-                    xs_b, ys_b, xs_r, ys_r = [], [], [], []
-                    for k in ke:
-                        uz = rlenu[int(k)]
-                        st_num = int(k) + 1
-                        is_ex = int(snout[int(k)]) > 0
-                        th = int(rleth[int(k)])
-                        for val in uz:
-                            if is_ex and not (metad and nm < 1) and int(val) > th:
-                                xs_r.append(st_num)
-                                ys_r.append(int(val))
-                            else:
-                                xs_b.append(st_num)
-                                ys_b.append(int(val))
-                    if xs_b:
-                        ax.scatter(xs_b, ys_b, color=_C4, s=26, edgecolors='none', zorder=3)
-                    if xs_r:
-                        ax.scatter(xs_r, ys_r, color=_C2, s=26, edgecolors='none', zorder=4)
-                    ax.set_xlim(*_r_pad(float(np.min(ke) + 1), float(np.max(ke) + 1), 0.04))
-                    ax.set_ylim(*_r_pad(1.0, float(ylim_top), 0.04))
-                    if int(np.max(ke)) + 1 > 100:
-                        ax.tick_params(axis='x', labelrotation=90)
-                    ax.set_xlabel("Stations")
-                    ax.set_ylabel("No. of identical consecutive values")
-                    ax.set_title(f"{varcli} run lengths")
-                    _apply_r_grid(ax, grd_hex)
-                    pdf.savefig(fig)
-                    plt.close(fig)
-
-            # 3. Initial Diagnostics: Availability, Number of Data, Histogram of All Data
-            # 3a. Data availability (clihomog.R L1700-1720)
-            if nm >= 0:
-                fig, ax = _new_square_fig()
-                avail = (~np.isnan(dat_q)).astype(np.uint8).T
-                cmap_avail = ListedColormap(['#ffffff', _C4])
-                ax.imshow(
-                    avail,
-                    aspect='auto',
-                    cmap=cmap_avail,
-                    vmin=0,
-                    vmax=1,
-                    interpolation='nearest',
-                    origin='lower',
-                    extent=[0.0, 1.0, 0.0, 1.0],
+                writer.add_pages_parallel(
+                    groups,
+                    lambda ke: _render_runlen_page(
+                        ke, rlenu, rleth, rlenx, snout, metad, nm, varcli, grd_hex, base_pt, title_pt,
+                    ),
+                    n_threads=n_threads,
+                    executor=pool,
                 )
-                # R-exact year ticks on X axis
-                yy = np.array([dt.year for dt in x_dates], dtype=np.int32)
-                if np.unique(yy).size < 3:
-                    yy_axis = np.arange(1, nd + 1, dtype=np.int32)
-                else:
-                    yy_axis = yy
+
+            # 3. Initial Diagnostics
+            # 3a. Data Availability (1-bit Indexed PDF XObject image)
+            if nm >= 0:
+                x0, y0, x1, y1 = _BOX_STD
+                w, h = x1 - x0, y1 - y0
+                avail_top_down = (~np.isnan(dat_q)).astype(np.uint8).T[::-1]  # shape (nei, nd)
+                packed = np.packbits(avail_top_down, axis=1).tobytes()
+                img_oid = writer.add_binary_image_xobject(packed, width=nd, height=nei, color0_hex="FFFFFF", color1_hex="0000FF")
+
+                yy = np.array([dt.year for dt in x_dates], dtype=np.int32) if is_date else np.arange(1, nd + 1, dtype=np.int32)
+                yy_axis = np.arange(1, nd + 1, dtype=np.int32) if np.unique(yy).size < 3 else yy
                 lb_x = _r_pretty(float(yy_axis.min()), float(yy_axis.max()), n=5)
                 lb_x_ints = sorted({
                     int(round(v)) for v in lb_x
                     if abs(v - round(v)) < 1e-6 and int(yy_axis.min()) <= int(round(v)) <= int(yy_axis.max())
-                })
-                if not lb_x_ints:
-                    lb_x_ints = sorted({int(yy_axis.min()), int(yy_axis.max())})
-                at_x, txt_x = [], []
+                }) or sorted({int(yy_axis.min()), int(yy_axis.max())})
                 denom_x = max(1, nd - 1)
-                for val_i in lb_x_ints:
-                    matches = np.where(yy_axis == val_i)[0]
-                    if matches.size > 0:
-                        at_x.append(float(matches[0]) / float(denom_x))
-                        txt_x.append(str(val_i))
-                ax.set_xticks(at_x)
-                ax.set_xticklabels(txt_x)
-                for vx in at_x:
-                    ax.axvline(vx, color=grd_hex, linestyle=(0, (1, 3)), linewidth=0.75)
+                x_ticks_av = []
+                for vi in lb_x_ints:
+                    m_idx = np.where(yy_axis == vi)[0]
+                    if m_idx.size > 0:
+                        x_ticks_av.append((x0 + (float(m_idx[0]) / float(denom_x)) * w, str(vi)))
 
                 lb_y = _r_pretty(1.0, float(nei), n=5)
                 lb_y_ints = sorted({
                     int(round(v)) for v in lb_y
                     if abs(v - round(v)) < 1e-6 and 1 <= int(round(v)) <= nei
-                })
-                if not lb_y_ints:
-                    lb_y_ints = list(range(1, nei + 1))
+                }) or list(range(1, nei + 1))
                 denom_y = max(1, nei - 1)
-                at_y = [(float(v) - 1.0) / float(denom_y) for v in lb_y_ints]
-                ax.set_yticks(at_y)
-                ax.set_yticklabels([str(v) for v in lb_y_ints])
-                for hy in at_y:
-                    ax.axhline(hy, color=grd_hex, linestyle=(0, (1, 3)), linewidth=0.75)
+                y_ticks_av = [(y0 + ((float(v) - 1.0) / float(denom_y)) * h, str(v)) for v in lb_y_ints]
 
-                for sp_name in ('top', 'right', 'bottom', 'left'):
-                    ax.spines[sp_name].set_visible(False)
-                ax.set_xlabel("Time")
-                ax.set_ylabel("Series")
-                ax.set_title(f"{varcli} data availability")
-                pdf.savefig(fig)
-                plt.close(fig)
+                parts_av = [
+                    f"q {w:.2f} 0 0 {h:.2f} {x0:.2f} {y0:.2f} cm /Im1 Do Q\n".encode("ascii"),
+                    _pdf_dotted_grid(x0, y0, x1, y1, [xp for xp, _ in x_ticks_av], [yp for yp, _ in y_ticks_av], grd_hex),
+                    _pdf_x_ticks(x_ticks_av, y0, base_pt * 0.94),
+                    _pdf_y_ticks(y_ticks_av, x0, base_pt * 0.94),
+                    pdf_text_cmd(0.5 * (x0 + x1), 22.0, "Time", base_pt, ha='center', va='baseline'),
+                    pdf_text_cmd(20.0, 0.5 * (y0 + y1), "Series", base_pt, ha='center', va='center', rotate_90=True),
+                    pdf_text_cmd(0.5 * (x0 + x1), y1 + 26.0, f"{varcli} data availability", title_pt, bold=True, ha='center', va='center'),
+                ]
+                writer.add_page_raw(b"".join(parts_av), xobjects={"Im1": img_oid})
 
-            # 3b. Number of data in all stations (clihomog.R L1722-1730)
-            fig, ax = _new_square_fig()
-            numdat = np.sum(~np.isnan(dat_q), axis=1)
-            ax.plot(x_dates, numdat, color=_C4, linewidth=0.95)
-            ax.axhline(5.0, color=_C3, linestyle='--', linewidth=0.95)
-            ax.axhline(3.0, color=_C2, linestyle='--', linewidth=0.95)
-            ax.set_ylim(*_r_pad(0.0, float(max(nei, 5)), 0.04))
-            ax.set_xlabel("Time")
-            ax.set_ylabel("Number of data")
-            ax.set_title(f"Number of {varcli} data in all stations")
-            _apply_r_grid(ax, grd_hex)
-            pdf.savefig(fig)
-            plt.close(fig)
+            # 3b. Number of data in all stations
+            x0, y0, x1, y1 = _BOX_STD
+            w, h = x1 - x0, y1 - y0
+            numdat = np.sum(~np.isnan(dat_q), axis=1).astype(np.float64)
+            y_lo_n, y_hi_n = _r_pad(0.0, float(max(nei, 5)), 0.04)
+            y_sc_n = h / max(1e-9, y_hi_n - y_lo_n)
+            y_ticks_n = [(y0 + (v - y_lo_n) * y_sc_n, _fmt_num(v)) for v in _r_pretty(0.0, float(max(nei, 5)), n=5) if y_lo_n <= v <= y_hi_n]
+            y5_px = y0 + (5.0 - y_lo_n) * y_sc_n
+            y3_px = y0 + (3.0 - y_lo_n) * y_sc_n
+            pb_num = encode_polyline_bytes(xs_std, numdat, y0, y_lo_n, y_sc_n, False)
+            parts_n = [
+                _pdf_dotted_grid(x0, y0, x1, y1, [xp for xp, _ in ticks_std], [yp for yp, _ in y_ticks_n], grd_hex),
+                f"q {x0:.2f} {y0:.2f} {w:.2f} {h:.2f} re W n\n".encode("ascii"),
+                b"q " + pdf_rgb_stroke(_C4) + b"0.95 w [] 0 d\n" + pb_num + b"Q\n",
+                b"q " + pdf_rgb_stroke(_C3) + f"0.95 w [4 4] 0 d {x0:.2f} {y5_px:.2f} m {x1:.2f} {y5_px:.2f} l S Q\n".encode("ascii"),
+                b"q " + pdf_rgb_stroke(_C2) + f"0.95 w [4 4] 0 d {x0:.2f} {y3_px:.2f} m {x1:.2f} {y3_px:.2f} l S Q\n".encode("ascii"),
+                b"Q\n",
+                _pdf_box_frame(x0, y0, x1, y1),
+                _pdf_x_ticks(ticks_std, y0, base_pt * 0.94),
+                _pdf_y_ticks(y_ticks_n, x0, base_pt * 0.94),
+                pdf_text_cmd(0.5 * (x0 + x1), 22.0, "Time", base_pt, ha='center', va='baseline'),
+                pdf_text_cmd(20.0, 0.5 * (y0 + y1), "Number of data", base_pt, ha='center', va='center', rotate_90=True),
+                pdf_text_cmd(0.5 * (x0 + x1), y1 + 26.0, f"Number of {varcli} data in all stations", title_pt, bold=True, ha='center', va='center'),
+            ]
+            writer.add_page_raw(b"".join(parts_n))
 
-            # 3c. Histogram of all data (clihomog.R L1732-1737)
+            # 3c. Histogram of all data (log barplot)
             valid_all = dat_q[~np.isnan(dat_q)]
             if valid_all.size > 0:
-                fig, ax = _new_square_fig()
-                zx = _r_hist_breaks(valid_all)
-                zy = _r_hist_counts(valid_all, zx)
-                mids = 0.5 * (zx[:-1] + zx[1:])
-                dx = np.diff(zx)
-                max_zy = max(1.0, float(np.max(zy)))
-                nz_mask = zy > 0
-                ax.bar(
-                    zx[:-1][nz_mask],
-                    zy[nz_mask],
-                    width=dx[nz_mask],
-                    align='edge',
-                    color=_C5,
-                    edgecolor='black',
-                    linewidth=0.75,
+                zx_all = _r_hist_breaks(valid_all)
+                zy_all = _r_hist_counts(valid_all, zx_all)
+                writer.add_page_compressed(
+                    _render_log_barplot_page(
+                        zx_all, [(zy_all, _C5)], varcli, "Histogram of all data",
+                        base_pt, title_pt, label_edges=False,
+                    )
                 )
-                ax.set_yscale('log')
-                ax.set_ylim(0.9, max_zy * 2.0)
-                ax.yaxis.set_major_locator(LogLocator(base=10.0, numticks=10))
-                ax.yaxis.set_minor_locator(NullLocator())
-                ax.yaxis.set_major_formatter(FuncFormatter(_r_log_formatter))
-                _apply_open_r_axes(ax, show_bottom=False)
-                # Label midpoints without overlap like R barplot(names.arg=zh$mids)
-                step_m = max(1, int(math.ceil(len(mids) / 12.0)))
-                ax.set_xticks(mids[::step_m])
-                ax.set_xticklabels([_fmt_num_label(v) for v in mids[::step_m]])
-                ax.set_xlabel(varcli)
-                ax.set_ylabel("Frequency")
-                ax.set_title("Histogram of all data")
-                pdf.savefig(fig)
-                plt.close(fig)
 
             # 4. Correlogram, Dendrogram, and Station Map (clihomog.R L1755-1840)
             if nei > 2 and corm is not None and est_d_clust is not None:
-                # 4a. Correlogram: 100x100 2D raster image with rev(rainbow(16, 0, 2/3))
-                fig, ax = _new_square_fig()
+                # 4a. Correlogram (100x100 RGB XObject image)
+                x0, y0, x1, y1 = _BOX_STD
+                w, h = x1 - x0, y1 - y0
                 xd_full = est_d_clust.ravel()
                 yc_full = corm.ravel()
                 valid_c = np.isfinite(xd_full) & np.isfinite(yc_full)
+                xmin, xmax, ymin, ymax = 0.0, 1.0, -1.0, 1.0
+                corr_xobj: Optional[Dict[str, int]] = None
+                img_cmd = b""
                 if np.any(valid_c):
                     xd_v = xd_full[valid_c]
                     yc_v = yc_full[valid_c]
@@ -813,160 +1316,213 @@ def generate_pdf(
                     ybin = np.linspace(ymin, ymax, 100)
                     ix = np.clip(np.searchsorted(xbin, xd_v, side='right') - 1, 0, 99)
                     iy = np.clip(np.searchsorted(ybin, yc_v, side='right') - 1, 0, 99)
-                    freq2d = np.zeros((100, 100), dtype=np.float64)
-                    np.add.at(freq2d, (iy, ix), 1.0)
-                    freq2d[freq2d == 0.0] = np.nan
-                    nz_max = int(np.nanmax(freq2d)) if not np.all(np.isnan(freq2d)) else 1
-                    rb_cols = _r_rainbow_rev(16)[: min(16, max(1, nz_max))]
-                    cmap_rb = ListedColormap(rb_cols)
-                    cmap_rb.set_bad('white')
-                    ax.imshow(
-                        freq2d,
-                        origin='lower',
-                        aspect='auto',
-                        interpolation='nearest',
-                        extent=[xmin, xmax, ymin, ymax],
-                        cmap=cmap_rb,
-                        vmin=1.0,
-                        vmax=float(max(1, nz_max)),
-                    )
-                    ax.set_xlim(xmin, xmax)
-                    ax.set_ylim(ymin, ymax)
-                ax.axhline(0.0, color=_C2, linewidth=0.95)
-                _apply_r_grid(ax, '#4d4d4d')
+                    freq2d = np.zeros((100, 100), dtype=np.int32)
+                    np.add.at(freq2d, (iy, ix), 1)
+                    nz_max = int(np.max(freq2d))
+                    rgb_img = np.full((100, 100, 3), 255, dtype=np.uint8)
+                    if nz_max > 0:
+                        n_cols = min(16, nz_max)
+                        pal = _r_rainbow_rev_rgb(16)[:n_cols]
+                        # Flip vertically so row 0 is ymax (PDF top-down image)
+                        f_top = freq2d[::-1]
+                        nz_m = f_top > 0
+                        if nz_max == 1:
+                            c_idx = np.zeros_like(f_top)
+                        else:
+                            c_idx = np.clip(
+                                np.floor((f_top - 1) * (n_cols - 1) / float(nz_max - 1)).astype(np.int32),
+                                0,
+                                n_cols - 1,
+                            )
+                        rgb_img[nz_m] = pal[c_idx[nz_m]]
+                    c_oid = writer.add_rgb_image_xobject(rgb_img.tobytes(), width=100, height=100)
+                    corr_xobj = {"Im1": c_oid}
+                    img_cmd = f"q {w:.2f} 0 0 {h:.2f} {x0:.2f} {y0:.2f} cm /Im1 Do Q\n".encode("ascii")
+
+                x_sc_c = w / max(1e-9, xmax - xmin)
+                y_sc_c = h / max(1e-9, ymax - ymin)
+                xt_c = [(x0 + (v - xmin) * x_sc_c, _fmt_num(v)) for v in _r_pretty(xmin, xmax, n=5) if xmin <= v <= xmax]
+                yt_c = [(y0 + (v - ymin) * y_sc_c, _fmt_num(v)) for v in _r_pretty(ymin, ymax, n=5) if ymin <= v <= ymax]
+                y_zero_c = y0 + (0.0 - ymin) * y_sc_c
                 corr_title = (
                     f"Correlogram of {nclust} sampled {varcli} series\n(First differences)"
                     if nei > nclust
                     else f"Correlogram of first difference {varcli} series"
                 )
-                ax.set_xlabel("Distance (km)")
-                ax.set_ylabel("Correlation coefficient")
-                ax.set_title(corr_title)
-                pdf.savefig(fig)
-                plt.close(fig)
+                parts_c = [
+                    img_cmd,
+                    _pdf_dotted_grid(x0, y0, x1, y1, [xp for xp, _ in xt_c], [yp for yp, _ in yt_c], '#4d4d4d'),
+                    (b"q " + pdf_rgb_stroke(_C2) + f"0.95 w [] 0 d {x0:.2f} {y_zero_c:.2f} m {x1:.2f} {y_zero_c:.2f} l S Q\n".encode("ascii")) if ymin <= 0.0 <= ymax else b"",
+                    _pdf_box_frame(x0, y0, x1, y1),
+                    _pdf_x_ticks(xt_c, y0, base_pt * 0.94),
+                    _pdf_y_ticks(yt_c, x0, base_pt * 0.94),
+                    pdf_text_cmd(0.5 * (x0 + x1), 22.0, "Distance (km)", base_pt, ha='center', va='baseline'),
+                    pdf_text_cmd(20.0, 0.5 * (y0 + y1), "Correlation coefficient", base_pt, ha='center', va='center', rotate_90=True),
+                    pdf_multiline_text(0.5 * (x0 + x1), y1 + 31.0, corr_title, title_pt, bold=True, ha='center', va='center', linespacing=1.18),
+                ]
+                writer.add_page_raw(b"".join(parts_c), xobjects=corr_xobj)
 
-                # 4b. Dendrogram: pure black tree, open left axis, no grid
+                # 4b. Dendrogram (scipy no_plot=True -> pure black PDF vector segments)
                 if hc_tree is not None and splc is not None:
-                    fig, ax = _new_square_fig()
+                    x0, y0, x1, y1 = _BOX_STD
+                    w, h = x1 - x0, y1 - y0
                     labels_dn = [str(int(k) + 1) for k in splc]
-                    leaf_fs = 5.0 if len(labels_dn) > 150 else (7.0 if len(labels_dn) > 60 else 9.5)
-                    dendrogram(
-                        hc_tree,
-                        labels=labels_dn,
-                        ax=ax,
-                        link_color_func=lambda _k: 'black',
-                        above_threshold_color='black',
-                        leaf_rotation=90.0,
-                        leaf_font_size=leaf_fs,
-                    )
-                    for coll in ax.collections:
-                        coll.set_linewidth(0.75)
+                    dn_data = dendrogram(hc_tree, labels=labels_dn, no_plot=True)
+                    icoord = np.asarray(dn_data['icoord'], dtype=np.float64)
+                    dcoord = np.asarray(dn_data['dcoord'], dtype=np.float64)
+                    ivl = dn_data['ivl']
+                    n_leaves = max(1, len(ivl))
+                    dx_lo, dx_hi = 0.0, float(n_leaves * 10)
+                    dy_hi = max(1e-6, float(np.max(dcoord)) * 1.04) if dcoord.size > 0 else 1.0
+                    dy_lo = 0.0
+                    # Reserve small gap at bottom for vertical leaf labels
+                    y_base = y0 + 18.0
+                    h_dn = y1 - y_base
+
+                    def mx_d(v: float) -> float:
+                        return x0 + (v - dx_lo) * (w / max(1e-9, dx_hi - dx_lo))
+
+                    def my_d(v: float) -> float:
+                        return y_base + (v - dy_lo) * (h_dn / dy_hi)
+
+                    parts_dn = [b"q 0 0 0 RG 0.7 w [] 0 d\n"]
+                    for seg_x, seg_y in zip(icoord, dcoord):
+                        parts_dn.append(
+                            f"{mx_d(seg_x[0]):.2f} {my_d(seg_y[0]):.2f} m "
+                            f"{mx_d(seg_x[1]):.2f} {my_d(seg_y[1]):.2f} l "
+                            f"{mx_d(seg_x[2]):.2f} {my_d(seg_y[2]):.2f} l "
+                            f"{mx_d(seg_x[3]):.2f} {my_d(seg_y[3]):.2f} l S\n".encode("ascii")
+                        )
+                    parts_dn.append(b"Q\n")
+
                     nc_dn = len(np.unique(ct)) if ct is not None else 1
-                    if nc_dn > 1 and cutlev is not None:
-                        ax.axhline(cutlev, color=_C2, linestyle='--', linewidth=0.95)
-                    _apply_open_r_axes(ax, show_bottom=False)
-                    ax.tick_params(axis='y', labelrotation=90)
-                    dn_title = (
-                        f"Dendrogram of {nclust} sampled stations"
-                        if nei > nclust
-                        else "Dendrogram of station clusters"
-                    )
-                    ax.set_xlabel("Stations")
-                    ax.set_ylabel("Dissimilarity")
-                    ax.set_title(dn_title)
-                    pdf.savefig(fig)
-                    plt.close(fig)
+                    if nc_dn > 1 and cutlev is not None and dy_lo <= cutlev <= dy_hi:
+                        yc_px = my_d(float(cutlev))
+                        parts_dn.append(
+                            b"q " + pdf_rgb_stroke(_C2) + f"0.95 w [4 4] 0 d {x0:.2f} {yc_px:.2f} m {x1:.2f} {yc_px:.2f} l S Q\n".encode("ascii")
+                        )
+
+                    # Vertical leaf labels
+                    leaf_fs = 4.2 if n_leaves > 150 else (6.5 if n_leaves > 60 else 9.0)
+                    for idx_l, lbl in enumerate(ivl):
+                        lx = mx_d(5.0 + 10.0 * idx_l)
+                        parts_dn.append(pdf_text_cmd(lx, y_base - 3.0, str(lbl), leaf_fs, ha='right', va='center', rotate_90=True))
+
+                    # Open left Y axis with rotated labels (matching R las=0)
+                    yt_dn = [(my_d(v), _fmt_num(v)) for v in _r_pretty(0.0, dy_hi / 1.04, n=5) if 0.0 <= v <= dy_hi]
+                    parts_dn.append(f"q 0 0 0 RG 0.75 w [] 0 d {x0 - 4.0:.2f} {my_d(0.0):.2f} m {x0 - 4.0:.2f} {yt_dn[-1][0] if yt_dn else y1:.2f} l S Q\n".encode("ascii"))
+                    parts_dn.append(_pdf_y_ticks(yt_dn, x0 - 4.0, base_pt * 0.92, rotate_90=True))
+                    dn_title = f"Dendrogram of {nclust} sampled stations" if nei > nclust else "Dendrogram of station clusters"
+                    parts_dn.append(pdf_text_cmd(0.5 * (x0 + x1), 22.0, "Stations", base_pt, ha='center', va='baseline'))
+                    parts_dn.append(pdf_text_cmd(20.0, 0.5 * (y_base + y1), "Dissimilarity", base_pt, ha='center', va='center', rotate_90=True))
+                    parts_dn.append(pdf_text_cmd(0.5 * (x0 + x1), y1 + 26.0, dn_title, title_pt, bold=True, ha='center', va='center'))
+                    writer.add_page_raw(b"".join(parts_dn))
 
                 # 4c. Station locations map with embedded Natural Earth world borders
                 if ct is not None and splc is not None:
-                    fig, ax = _new_square_fig(_MAP_MARGINS)
                     xr = est_i['X'].to_numpy(dtype=np.float64)
                     yr = est_i['Y'].to_numpy(dtype=np.float64)
                     zxr_min, zxr_max = float(np.min(xr)), float(np.max(xr))
                     zyr_min, zyr_max = float(np.min(yr)), float(np.max(yr))
                     zxm = max((zxr_max - zxr_min) * 0.10, 0.05)
                     zym = max((zyr_max - zyr_min) * 0.10, 0.05)
-                    xlim = (zxr_min - zxm, zxr_max + zxm)
-                    ylim = (zyr_min - zym, zyr_max + zym)
-                    ax.set_xlim(*xlim)
-                    ax.set_ylim(*ylim)
+                    xlim_m = (zxr_min - zxm, zxr_max + zxm)
+                    ylim_m = (zyr_min - zym, zyr_max + zym)
                     mean_lat = 0.5 * (zyr_min + zyr_max)
                     cos_lat = max(0.05, abs(math.cos(math.radians(mean_lat))))
-                    ax.set_aspect(1.0 / cos_lat, adjustable='box')
+                    # Fit aspect box inside [68, 444] x [66, 438]
+                    max_w, max_h = 376.0, 372.0
+                    data_aspect = ((ylim_m[1] - ylim_m[0]) / max(1e-9, xlim_m[1] - xlim_m[0])) / cos_lat
+                    if data_aspect >= max_h / max_w:
+                        mh = max_h
+                        mw = max_h / data_aspect
+                    else:
+                        mw = max_w
+                        mh = max_w * data_aspect
+                    mx0 = 256.0 - 0.5 * mw
+                    mx1 = mx0 + mw
+                    my0 = 252.0 - 0.5 * mh
+                    my1 = my0 + mh
+                    x_sc_m = mw / max(1e-9, xlim_m[1] - xlim_m[0])
+                    y_sc_m = mh / max(1e-9, ylim_m[1] - ylim_m[0])
 
-                    draw_world_borders(ax, xlim, ylim, color=map_hex, linewidth=0.75, zorder=1.5)
-                    _apply_r_grid(ax, '#666666')
+                    def map_x(v: float) -> float:
+                        return mx0 + (v - xlim_m[0]) * x_sc_m
+
+                    def map_y(v: float) -> float:
+                        return my0 + (v - ylim_m[0]) * y_sc_m
+
+                    xt_m = [(map_x(v), _fmt_num(v)) for v in _r_pretty(xlim_m[0], xlim_m[1], n=5) if xlim_m[0] <= v <= xlim_m[1]]
+                    yt_m = [(map_y(v), _fmt_num(v)) for v in _r_pretty(ylim_m[0], ylim_m[1], n=5) if ylim_m[0] <= v <= ylim_m[1]]
+
+                    parts_m = [
+                        _pdf_dotted_grid(mx0, my0, mx1, my1, [xp for xp, _ in xt_m], [yp for yp, _ in yt_m], '#666666'),
+                        f"q {mx0:.2f} {my0:.2f} {mw:.2f} {mh:.2f} re W n\n".encode("ascii"),
+                    ]
+
+                    # Draw embedded world borders intersecting viewport
+                    w_lon, w_lat, w_starts, w_bbox = _load_world_borders()
+                    if w_bbox.shape[0] > 0:
+                        bmask = (
+                            (w_bbox[:, 2] >= xlim_m[0]) & (w_bbox[:, 0] <= xlim_m[1])
+                            & (w_bbox[:, 3] >= ylim_m[0]) & (w_bbox[:, 1] <= ylim_m[1])
+                        )
+                        idxs_b = np.where(bmask)[0]
+                        if idxs_b.size > 0:
+                            parts_m.append(b"q " + pdf_rgb_stroke(map_hex) + b"0.75 w [] 0 d\n")
+                            for kb in idxs_b:
+                                s0, s1 = int(w_starts[kb]), int(w_starts[kb + 1])
+                                if s1 - s0 >= 2:
+                                    bxs = mx0 + (w_lon[s0:s1].astype(np.float64) - xlim_m[0]) * x_sc_m
+                                    pb_w = encode_polyline_bytes(
+                                        bxs, w_lat[s0:s1].astype(np.float64), my0, ylim_m[0], y_sc_m,
+                                        use_log10_m5=False, collapse_horizontal=False,
+                                    )
+                                    if pb_w:
+                                        parts_m.append(pb_w)
+                            parts_m.append(b"Q\n")
 
                     nc = len(np.unique(ct))
                     splc_arr = np.asarray(splc, dtype=np.int64)
                     if nei > 99:
-                        # Non-sampled stations first as small red '+'
                         in_sample = np.zeros(nei, dtype=bool)
                         in_sample[splc_arr] = True
                         unsampled = np.where(~in_sample)[0]
                         if unsampled.size > 0:
-                            ax.scatter(
-                                xr[unsampled],
-                                yr[unsampled],
-                                marker='+',
-                                color=_C2,
-                                s=14,
-                                linewidths=0.65,
-                                zorder=2.5,
-                            )
-                        # Sampled stations plotted with R pch=ct and colores2[ct]
+                            parts_m.append(b"q " + pdf_rgb_stroke(_C2) + b"0.6 w [] 0 d\n")
+                            r_u = 1.9
+                            for ui in unsampled:
+                                ux, uy = map_x(float(xr[ui])), map_y(float(yr[ui]))
+                                parts_m.append(
+                                    f"{ux - r_u:.2f} {uy:.2f} m {ux + r_u:.2f} {uy:.2f} l "
+                                    f"{ux:.2f} {uy - r_u:.2f} m {ux:.2f} {uy + r_u:.2f} l\n".encode("ascii")
+                                )
+                            parts_m.append(b"S Q\n")
+
                         for c_val in sorted(np.unique(ct)):
                             c_int = int(c_val)
                             idx_c = splc_arr[ct == c_val]
                             col_c = _C4 if nc == 1 else _COLORES2[(c_int - 1) % len(_COLORES2)]
-                            marker_c, is_stroke_only = _R_PCH_MARKERS.get(((c_int - 1) % 9) + 1, ('o', False))
-                            if is_stroke_only:
-                                ax.scatter(
-                                    xr[idx_c],
-                                    yr[idx_c],
-                                    marker=marker_c,
-                                    color=col_c,
-                                    s=36,
-                                    linewidths=1.0,
-                                    zorder=3.5,
-                                )
-                            else:
-                                ax.scatter(
-                                    xr[idx_c],
-                                    yr[idx_c],
-                                    marker=marker_c,
-                                    facecolors='none',
-                                    edgecolors=col_c,
-                                    s=36,
-                                    linewidths=1.0,
-                                    zorder=3.5,
-                                )
+                            pch_c = ((c_int - 1) % 9) + 1
+                            for si in idx_c:
+                                parts_m.append(_pdf_pch_marker(map_x(float(xr[si])), map_y(float(yr[si])), pch_c, 3.2, col_c))
                     else:
                         for idx_s in range(len(splc_arr)):
                             st_i = int(splc_arr[idx_s])
                             col_s = _C4 if nc == 1 else _COLORES2[(int(ct[idx_s]) - 1) % len(_COLORES2)]
-                            ax.text(
-                                xr[st_i],
-                                yr[st_i],
-                                str(st_i + 1),
-                                color=col_s,
-                                fontsize=10.5,
-                                fontweight='normal',
-                                ha='center',
-                                va='center',
-                                zorder=3.5,
+                            parts_m.append(
+                                pdf_text_cmd(map_x(float(xr[st_i])), map_y(float(yr[st_i])), str(st_i + 1), 10.5, ha='center', va='center', color=col_s)
                             )
 
-                    map_title = (
-                        f"{varcli} station locations"
-                        if nc == 1
-                        else f"{varcli} station locations ({nc} clusters)"
-                    )
-                    ax.set_title(map_title)
-                    pdf.savefig(fig)
-                    plt.close(fig)
+                    parts_m.append(b"Q\n")  # end clip
+                    parts_m.append(_pdf_box_frame(mx0, my0, mx1, my1))
+                    parts_m.append(_pdf_x_ticks(xt_m, my0, base_pt * 0.94))
+                    parts_m.append(_pdf_y_ticks(yt_m, mx0, base_pt * 0.94))
+                    map_title = f"{varcli} station locations" if nc == 1 else f"{varcli} station locations ({nc} clusters)"
+                    parts_m.append(pdf_text_cmd(0.5 * (mx0 + mx1), my1 + 26.0, map_title, title_pt, bold=True, ha='center', va='center'))
+                    writer.add_page_raw(b"".join(parts_m))
 
-            # onlyQC stops after initial graphics (clihomog.R L1844-1873)
+            # onlyQC / cumc stops after initial graphics
             if only_qc:
                 if verb:
                     print(f" PDF saved (onlyQC): {pdf_file}")
@@ -979,7 +1535,6 @@ def generate_pdf(
             splits_all = split_plots or []
             stage_hists = stage_hist_tvx or {}
 
-            # Fallback stage schedule if caller did not supply stages_executed
             if stages_executed is None:
                 eff_inht = (0.0, 0.0) if (expl or metad) else inht
                 stages_to_render: List[Dict[str, Any]] = []
@@ -1000,6 +1555,8 @@ def generate_pdf(
             else:
                 stages_to_render = list(stages_executed)
 
+            # Prebuild static background shared by ALL anomaly pages (splits + Stage 3)
+            anom_bg = _build_anomaly_static_bg(ticks_anom, grd_hex, base_pt, cex)
             has_stage_tags = any('stage' in sp for sp in splits_all)
             splits_emitted = False
 
@@ -1009,7 +1566,6 @@ def generate_pdf(
                 wd_k = float(stg.get('wd', wd_seq[min(ks - 1, len(wd_seq) - 1)]))
                 nref_k = int(stg.get('nref', nref_seq[min(ks - 1, len(nref_seq) - 1)]))
 
-                # Stage divider page (clihomog.R L2011-2017)
                 if cumc is None:
                     if ks == 1:
                         sub_txt = (
@@ -1034,18 +1590,11 @@ def generate_pdf(
                             f"wd = {int(round(wd_k))} km and nref = {nref_k}"
                         )
                         sub_sz = 20.5
-                    _save_text_page(
-                        pdf,
-                        top_text=f"Stage {ks}",
-                        bottom_text=sub_txt,
-                        top_size=31.0,
-                        bottom_size=sub_sz,
-                        top_y=0.4,
-                        bottom_y=-0.3,
+                    writer.add_page_compressed(
+                        _build_text_page_compressed(f"Stage {ks}", sub_txt, top_size=31.0, bottom_size=sub_sz)
                     )
 
                 if ks in (1, 2):
-                    # Emit split anomaly pages for stage ks (clihomog.R L2391-2415)
                     if has_stage_tags:
                         stage_splits = [sp for sp in splits_all if int(sp.get('stage', 1)) == ks]
                     elif not splits_emitted:
@@ -1054,116 +1603,124 @@ def generate_pdf(
                     else:
                         stage_splits = []
 
-                    for sp in stage_splits:
-                        kp_dt = x_dates[int(sp['kp']) - 1]
-                        _plot_r_anomaly_series(
-                            pdf=pdf,
-                            x_dates=x_dates,
+                    def _render_split_item(sp: Dict[str, Any]) -> bytes:
+                        kp_px = float(xs_anom[int(sp['kp']) - 1])
+                        return _render_anomaly_page_compressed(
+                            static_bg=anom_bg,
+                            xs_px=xs_anom,
                             sanom_col=sp['sanom'],
                             nrefs_col=sp.get('nrefs'),
                             mindist_col=sp.get('mindist'),
                             title=sp['title'],
                             lw=lw_anom,
-                            grdcol=grd_hex,
-                            cex=cex,
-                            markers=[(kp_dt, _C2, '--', 5.02, str(int(sp['score'])), _C1)],
+                            title_pt=title_pt,
+                            score_fs=score_fs,
+                            markers=[(kp_px, _C2, b"[4 4] 0", 5.02, str(int(sp['score'])), _C1)],
                         )
 
-                    # Histogram of max test at end of Stage ks (clihomog.R L2477-2480)
+                    writer.add_pages_parallel(stage_splits, _render_split_item, n_threads=n_threads, executor=pool)
+
                     tvx_k = stage_hists.get(ks)
                     if tvx_k is not None:
                         z_pos = tvx_k[np.isfinite(tvx_k) & (tvx_k > 0.0)]
-                        if z_pos.size > 0:
-                            _plot_r_hist(
-                                pdf=pdf,
-                                vals=z_pos,
-                                color=_C3 if ks == 1 else _C5,
-                                xlabel=inhtest,
-                                ylabel="Frequency",
-                                title=f"Histogram of maximum {inhtest} (Stage {ks})",
-                                nbins=20,
-                            )
+                        h_bytes = _render_open_hist_page(
+                            z_pos, _C3 if ks == 1 else _C5, inhtest, "Frequency",
+                            f"Histogram of maximum {inhtest} (Stage {ks})", base_pt, title_pt, nbins=20,
+                        )
+                        if h_bytes is not None:
+                            writer.add_page_compressed(h_bytes)
 
-                    # Two separate split summary pages at Stage 2 / inh<1 (clihomog.R L2481-2490)
                     if stg.get('draw_splits_summary', False):
                         nsp_arr = np.asarray(nsp, dtype=np.float64)
                         max_sp = max(9, int(np.max(nsp_arr)) + 1) if nsp_arr.size > 0 else 9
                         brks_sp = np.arange(0, max_sp + 1, dtype=np.float64) - 0.5
-                        _plot_r_hist(
-                            pdf=pdf,
-                            vals=nsp_arr,
-                            color=_C7,
-                            xlabel="Number of splits",
-                            ylabel="Number of stations",
-                            title="Number of splits per station",
-                            breaks=brks_sp,
+                        sp_bytes = _render_open_hist_page(
+                            nsp_arr, _C7, "Number of splits", "Number of stations",
+                            "Number of splits per station", base_pt, title_pt, breaks=brks_sp,
                         )
+                        if sp_bytes is not None:
+                            writer.add_page_compressed(sp_bytes)
 
-                        fig, ax = _new_square_fig()
-                        yrs_axis = np.arange(anyi, anyf + 1, dtype=np.int32)
+                        # Splits per year (separate page, red vertical needles)
+                        x0, y0, x1, y1 = _BOX_STD
+                        w, h = x1 - x0, y1 - y0
+                        yrs_axis = np.arange(anyi, anyf + 1, dtype=np.float64)
                         nsy_arr = np.asarray(nsy, dtype=np.float64)
-                        w_bar = min(5, int(math.ceil(400.0 / max(1, na))))
-                        ax.vlines(
-                            yrs_axis,
-                            0.0,
-                            nsy_arr,
-                            color=_C2,
-                            linewidth=float(w_bar) * 0.85,
-                            capstyle='round',
-                            zorder=3,
-                        )
                         ymax_yr = float(max(10, int(np.max(nsy_arr)))) if nsy_arr.size > 0 else 10.0
+                        x_lo_y, x_hi_y = (float(anyi) - 0.5, float(anyf) + 0.5) if anyf <= anyi else _r_pad(float(anyi), float(anyf), 0.04)
+                        y_lo_y, y_hi_y = _r_pad(0.0, ymax_yr, 0.04)
+                        x_sc_y = w / max(1e-9, x_hi_y - x_lo_y)
+                        y_sc_y = h / max(1e-9, y_hi_y - y_lo_y)
                         if anyf <= anyi:
-                            ax.set_xlim(float(anyi) - 0.5, float(anyf) + 0.5)
+                            xt_y = [(x0 + (float(anyi) - x_lo_y) * x_sc_y, str(anyi))]
                         else:
-                            ax.set_xlim(*_r_pad(float(anyi), float(anyf), 0.04))
-                        ax.set_ylim(*_r_pad(0.0, ymax_yr, 0.04))
-                        ax.set_xlabel("Years")
-                        ax.set_ylabel("Number of splits")
-                        ax.set_title("Number of splits per year")
-                        _apply_r_grid(ax, grd_hex)
-                        pdf.savefig(fig)
-                        plt.close(fig)
+                            xt_y = [(x0 + (v - x_lo_y) * x_sc_y, _fmt_num(v)) for v in _r_pretty(float(anyi), float(anyf), n=5) if x_lo_y <= v <= x_hi_y]
+                        yt_y = [(y0 + (v - y_lo_y) * y_sc_y, _fmt_num(v)) for v in _r_pretty(0.0, ymax_yr, n=5) if y_lo_y <= v <= y_hi_y]
+                        w_bar = float(min(5, int(math.ceil(400.0 / max(1, na))))) * 0.85
+                        y0_bar = y0 + (0.0 - y_lo_y) * y_sc_y
+                        parts_yr = [
+                            _pdf_dotted_grid(x0, y0, x1, y1, [xp for xp, _ in xt_y], [yp for yp, _ in yt_y], grd_hex),
+                            f"q {x0:.2f} {y0:.2f} {w:.2f} {h:.2f} re W n\n".encode("ascii"),
+                            b"q " + pdf_rgb_stroke(_C2) + f"{w_bar:.2f} w 1 J [] 0 d\n".encode("ascii"),
+                        ]
+                        for yv, nv in zip(yrs_axis, nsy_arr):
+                            if nv > 0:
+                                xp = x0 + (yv - x_lo_y) * x_sc_y
+                                yp = y0 + (nv - y_lo_y) * y_sc_y
+                                parts_yr.append(f"{xp:.2f} {y0_bar:.2f} m {xp:.2f} {yp:.2f} l\n".encode("ascii"))
+                        parts_yr.append(b"S Q Q\n")
+                        parts_yr.append(_pdf_box_frame(x0, y0, x1, y1))
+                        parts_yr.append(_pdf_x_ticks(xt_y, y0, base_pt * 0.94))
+                        parts_yr.append(_pdf_y_ticks(yt_y, x0, base_pt * 0.94))
+                        parts_yr.append(pdf_text_cmd(0.5 * (x0 + x1), 22.0, "Years", base_pt, ha='center', va='baseline'))
+                        parts_yr.append(pdf_text_cmd(20.0, 0.5 * (y0 + y1), "Number of splits", base_pt, ha='center', va='center', rotate_90=True))
+                        parts_yr.append(pdf_text_cmd(0.5 * (x0 + x1), y1 + 26.0, "Number of splits per year", title_pt, bold=True, ha='center', va='center'))
+                        writer.add_page_raw(b"".join(parts_yr))
 
                 elif ks == 3:
-                    # Stage 3 Final Standardized Anomalies per derived series (clihomog.R L2510-2554)
+                    # Pre-group derived series indices by original station (exact R loop order)
+                    by_orig: List[List[int]] = [[] for _ in range(nei)]
+                    for idx_s, orig_1b in enumerate(iest):
+                        by_orig[orig_1b - 1].append(idx_s)
+                    ordered_s = [i_s for group_s in by_orig for i_s in group_s]
                     has_nr = nrefs is not None and nrefs.ndim == 2 and nrefs.shape == (nd, ne)
                     has_md = mindist is not None and mindist.ndim == 2 and mindist.shape == (nd, ne)
-                    for io in range(nei):
-                        wi = [idx for idx, val in enumerate(iest) if val == io + 1]
-                        for i_s in wi:
-                            markers_s = []
-                            tv_w = float(tVx_final[i_s]) if i_s < len(tVx_final) else np.nan
-                            if np.isfinite(tv_w) and math.floor(tv_w) >= 1 and int(kpx_w_final[i_s]) > 0:
-                                kp_w = x_dates[int(kpx_w_final[i_s]) - 1]
-                                markers_s.append((kp_w, _C3, '--', 5.02, str(int(math.floor(tv_w))), _C3))
-                            tv_g = float(snht_final[i_s]) if i_s < len(snht_final) else np.nan
-                            if np.isfinite(tv_g) and math.floor(tv_g) >= 1 and int(kpx_g_final[i_s]) > 0:
-                                kp_g = x_dates[int(kpx_g_final[i_s]) - 1]
-                                markers_s.append((kp_g, _C1, '-.', -5.2, str(int(math.floor(tv_g))), _C1))
+                    codes_c = [str(c) for c in est_c['Code']]
+                    names_c = [str(nm_s) for nm_s in est_c['Name']]
 
-                            _plot_r_anomaly_series(
-                                pdf=pdf,
-                                x_dates=x_dates,
-                                sanom_col=sanom[:, i_s],
-                                nrefs_col=nrefs[:, i_s] if has_nr else None,
-                                mindist_col=mindist[:, i_s] if has_md else None,
-                                title=f"{varcli}   {i_s + 1} ({est_c.iloc[i_s]['Code']})\n{est_c.iloc[i_s]['Name']}",
-                                lw=lw_anom,
-                                grdcol=grd_hex,
-                                cex=cex,
-                                markers=markers_s,
-                            )
+                    def _render_stage3_item(i_s: int) -> bytes:
+                        markers_s: List[Tuple[float, str, bytes, float, str, str]] = []
+                        tv_w = float(tVx_final[i_s]) if i_s < len(tVx_final) else np.nan
+                        if np.isfinite(tv_w) and math.floor(tv_w) >= 1 and int(kpx_w_final[i_s]) > 0:
+                            kp_w = float(xs_anom[int(kpx_w_final[i_s]) - 1])
+                            markers_s.append((kp_w, _C3, b"[4 4] 0", 5.02, str(int(math.floor(tv_w))), _C3))
+                        tv_g = float(snht_final[i_s]) if i_s < len(snht_final) else np.nan
+                        if np.isfinite(tv_g) and math.floor(tv_g) >= 1 and int(kpx_g_final[i_s]) > 0:
+                            kp_g = float(xs_anom[int(kpx_g_final[i_s]) - 1])
+                            markers_s.append((kp_g, _C1, b"[4 2 1 2] 0", -5.2, str(int(math.floor(tv_g))), _C1))
+                        return _render_anomaly_page_compressed(
+                            static_bg=anom_bg,
+                            xs_px=xs_anom,
+                            sanom_col=sanom[:, i_s],
+                            nrefs_col=nrefs[:, i_s] if has_nr else None,
+                            mindist_col=mindist[:, i_s] if has_md else None,
+                            title=f"{varcli}   {i_s + 1} ({codes_c[i_s]})\n{names_c[i_s]}",
+                            lw=lw_anom,
+                            title_pt=title_pt,
+                            score_fs=score_fs,
+                            markers=markers_s,
+                        )
 
-            # 6. Final Graphics Divider & Adjusted Series / Corrections (clihomog.R L2558-2624)
-            _save_text_page(
-                pdf,
-                top_text="Final graphics",
-                bottom_text="Adjusted series and\napplied corrections",
-                top_size=31.0,
-                bottom_size=22.5,
-                top_y=0.4,
-                bottom_y=-0.3,
+                    writer.add_pages_parallel(ordered_s, _render_stage3_item, n_threads=n_threads, executor=pool)
+
+            # 6. Final Graphics Divider & Adjusted Series / Corrections (parallel batched)
+            writer.add_page_compressed(
+                _build_text_page_compressed(
+                    "Final graphics",
+                    "Adjusted series and\napplied corrections",
+                    top_size=31.0,
+                    bottom_size=22.5,
+                )
             )
 
             ndpy = int(round(nd / max(1, na)))
@@ -1179,208 +1736,119 @@ def generate_pdf(
                 else:
                     ylabd = f"Running annual means{unit_suffix}"
                     scale_flt = 1.0 / float(ndpy)
+            ylab_c = "Correction factors" if std == 2 else f"Correction terms{unit_suffix}"
 
-            # R uses colores[2:16] -> _COLORES2[1:16]
-            line_palette = _COLORES2[1:16]
-            for i in range(nei):
-                wi = [idx for idx, val in enumerate(iest) if val == i + 1]
-                fig, (ax1, ax2) = plt.subplots(
-                    2, 1, figsize=_FIGSIZE, sharex=True, gridspec_kw={'height_ratios': [1.0, 1.0]}
+            by_orig_f: List[List[int]] = [[] for _ in range(nei)]
+            for idx_s, orig_1b in enumerate(iest):
+                by_orig_f[orig_1b - 1].append(idx_s)
+            codes_i = [str(c) for c in est_c['Code'].iloc[:nei]]
+            names_i = [str(nm_s) for nm_s in est_c['Name'].iloc[:nei]]
+
+            def _render_final_item(st_i: int) -> bytes:
+                return _render_final_adj_corr_page(
+                    st_idx=st_i,
+                    wi=by_orig_f[st_i],
+                    xs_px=xs_std,
+                    time_ticks=ticks_std,
+                    dat_q=dat_q,
+                    dah=dah,
+                    w_flt=w_flt,
+                    scale_flt=scale_flt,
+                    std=std,
+                    ylabd=ylabd,
+                    ylab_c=ylab_c,
+                    title=f"{varcli}   {st_i + 1} ({codes_i[st_i]})\n{names_i[st_i]}",
+                    grd_hex=grd_hex,
+                    base_pt=base_pt,
+                    title_pt=title_pt,
                 )
-                fig.subplots_adjust(**_FINAL_MARGINS)
 
-                yo = dat_q[:, i]
-                yo_f = _centered_moving_filter(yo, w_flt) * scale_flt
-                y_sub = dah[:, wi]
-                yf_mat = _centered_moving_filter(y_sub, w_flt) * scale_flt
+            writer.add_pages_parallel(list(range(nei)), _render_final_item, n_threads=n_threads, executor=pool)
 
-                # Homogenized lines first, original black observations ON TOP (clihomog.R L2589-2590)
-                for j_pos in range(len(wi)):
-                    col_j = line_palette[j_pos % len(line_palette)]
-                    ax1.plot(x_dates, yf_mat[:, j_pos], color=col_j, linewidth=0.95)
-                ax1.plot(x_dates, yo_f, color=_C1, linewidth=0.95, zorder=4)
-
-                yf_fin = yf_mat[np.isfinite(yf_mat)]
-                if yf_fin.size > 0:
-                    y1_lo = float(math.floor(float(np.min(yf_fin))))
-                    y1_hi = float(math.ceil(float(np.max(yf_fin))))
-                    ax1.set_ylim(*_r_pad(y1_lo, y1_hi, 0.04))
-                ax1.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
-                ax1.set_ylabel(ylabd)
-                ax1.set_title(f"{varcli}   {i + 1} ({est_c.iloc[i]['Code']})\n{est_c.iloc[i]['Name']}")
-                _apply_r_grid(ax1, grd_hex)
-
-                # Corrections bottom panel (clihomog.R L2601-2620)
-                if std == 2:
-                    yo_nz = np.where(yo == 0.0, np.nan, yo)[:, None]
-                    y_nz = np.where(y_sub == 0.0, np.nan, y_sub)
-                    with np.errstate(divide='ignore', invalid='ignore'):
-                        yd_mat = y_nz / yo_nz
-                    ylab_c = "Correction factors"
-                else:
-                    yd_mat = y_sub - yo[:, None]
-                    ylab_c = f"Correction terms{unit_suffix}"
-
-                for j_pos in range(len(wi)):
-                    col_j = line_palette[j_pos % len(line_palette)]
-                    ax2.plot(x_dates, yd_mat[:, j_pos], color=col_j, linewidth=0.95)
-
-                yd_fin = yd_mat[np.isfinite(yd_mat)]
-                if yd_fin.size > 0:
-                    y2_lo = float(math.floor(float(np.min(yd_fin))))
-                    y2_hi = float(math.ceil(float(np.max(yd_fin))))
-                else:
-                    y2_lo, y2_hi = (0.0, 2.0) if std == 2 else (-1.0, 1.0)
-                if std == 2 and y2_hi <= 2.0:
-                    y2_lo, y2_hi = 0.0, 2.0
-                if std != 2 and y2_lo >= -1.0 and y2_hi <= 1.0:
-                    y2_lo, y2_hi = -1.0, 1.0
-                ax2.set_ylim(*_r_pad(y2_lo, y2_hi, 0.04))
-                ax2.set_xlabel("Time")
-                ax2.set_ylabel(ylab_c)
-                _apply_r_grid(ax2, grd_hex)
-
-                pdf.savefig(fig)
-                plt.close(fig)
-
-            # 7. Final Histograms & Quality/Singularity (clihomog.R L2663-2757)
+            # 7. Final Histograms & Quality/Singularity
             inht_0 = float(inht[0]) if len(inht) > 0 else 0.0
             inht_1 = float(inht[1]) if len(inht) > 1 else inht_0
 
             if inht_0 > 0.0 or expl:
                 z_w = tVx_final[np.isfinite(tVx_final) & (tVx_final > 0.0)]
-                if z_w.size > 0:
-                    _plot_r_hist(
-                        pdf=pdf,
-                        vals=z_w,
-                        color=_C3,
-                        xlabel=inhtest,
-                        ylabel="Frequency",
-                        title=f"Histogram of maximum windowed {inhtest}",
-                        nbins=20,
-                    )
+                hw = _render_open_hist_page(
+                    z_w, _C3, inhtest, "Frequency", f"Histogram of maximum windowed {inhtest}",
+                    base_pt, title_pt, nbins=20,
+                )
+                if hw is not None:
+                    writer.add_page_compressed(hw)
 
             if inht_1 > 0.0 or expl:
                 z_g = snht_final[np.isfinite(snht_final)]
-                if z_g.size > 0:
-                    _plot_r_hist(
-                        pdf=pdf,
-                        vals=z_g,
-                        color=_C5,
-                        xlabel=inhtest,
-                        ylabel="Frequency",
-                        title=f"Histogram of maximum global {inhtest}",
-                        nbins=20,
-                    )
+                hg = _render_open_hist_page(
+                    z_g, _C5, inhtest, "Frequency", f"Histogram of maximum global {inhtest}",
+                    base_pt, title_pt, nbins=20,
+                )
+                if hg is not None:
+                    writer.add_page_compressed(hg)
 
-            # Standardized anomalies histogram: green + orange2 (restored) + red (deleted)
+            # Standardized anomalies histogram (green + orange2 restored + red deleted)
             combined_parts = [sanom.ravel()]
             if outan is not None:
                 combined_parts.append(outan.ravel())
             combined = np.concatenate(combined_parts)
             combined = combined[np.isfinite(combined)]
             if combined.size > 0:
-                fig, ax = _new_square_fig()
-                zx = _r_hist_breaks(combined)
-                zy = _r_hist_counts(combined, zx)
-                dx = np.diff(zx)
-                max_zy = max(1.0, float(np.max(zy)))
-                nz = zy > 0
-                ax.bar(
-                    zx[:-1][nz],
-                    zy[nz],
-                    width=dx[nz],
-                    align='edge',
-                    color=_SANOM_GREEN,
-                    edgecolor='black',
-                    linewidth=0.75,
-                )
-
-                # Extract deleted (Deleted==1) and restored (delout not in Delout) matching R L2738-2751
+                zx_a = _r_hist_breaks(combined)
+                zy_base = _r_hist_counts(combined, zx_a)
                 del_anom = np.empty(0, dtype=np.float64)
                 if out_df is not None and len(out_df) > 0 and 'Deleted' in out_df.columns:
                     col_an = 'Anomaly (std.devs.)' if 'Anomaly (std.devs.)' in out_df.columns else 'Anomaly'
                     if col_an in out_df.columns:
-                        del_anom = (
-                            out_df.loc[out_df['Deleted'] == 1, col_an]
-                            .dropna()
-                            .to_numpy(dtype=np.float64)
-                        )
+                        del_anom = out_df.loc[out_df['Deleted'] == 1, col_an].dropna().to_numpy(dtype=np.float64)
                 del_set = set(float(v) for v in del_anom)
                 restored_anom = np.asarray(
                     [float(v) for v in (delout or []) if np.isfinite(v) and float(v) not in del_set],
                     dtype=np.float64,
                 )
-
+                layers_a: List[Tuple[np.ndarray, str]] = [(zy_base, _SANOM_GREEN)]
                 if restored_anom.size > 0:
-                    zy_o = _r_hist_counts(restored_anom, zx)
-                    nz_o = zy_o > 0
-                    if np.any(nz_o):
-                        ax.bar(
-                            zx[:-1][nz_o],
-                            zy_o[nz_o],
-                            width=dx[nz_o],
-                            align='edge',
-                            color=_C7,
-                            edgecolor='black',
-                            linewidth=0.75,
-                        )
-
+                    layers_a.append((_r_hist_counts(restored_anom, zx_a), _C7))
                 if del_anom.size > 0:
-                    zy_r = _r_hist_counts(del_anom, zx)
-                    nz_r = zy_r > 0
-                    if np.any(nz_r):
-                        ax.bar(
-                            zx[:-1][nz_r],
-                            zy_r[nz_r],
-                            width=dx[nz_r],
-                            align='edge',
-                            color=_C2,
-                            edgecolor='black',
-                            linewidth=0.75,
-                        )
+                    layers_a.append((_r_hist_counts(del_anom, zx_a), _C2))
+                writer.add_page_compressed(
+                    _render_log_barplot_page(
+                        zx_a, layers_a, "Anomalies (standard deviations)",
+                        "Histogram of standardized anomalies",
+                        base_pt, title_pt, label_edges=True,
+                    )
+                )
 
-                ax.set_yscale('log')
-                ax.set_ylim(0.9, max_zy * 2.0)
-                ax.yaxis.set_major_locator(LogLocator(base=10.0, numticks=10))
-                ax.yaxis.set_minor_locator(NullLocator())
-                ax.yaxis.set_major_formatter(FuncFormatter(_r_log_formatter))
-                _apply_open_r_axes(ax, show_bottom=True)
-                ax.set_xticks(zx)
-                step_x = max(1, int(math.ceil(len(zx) / 13.0)))
-                ax.set_xticklabels([_fmt_num_label(v) if (i % step_x == 0 or i == len(zx) - 1) else '' for i, v in enumerate(zx)])
-                ax.set_xlim(*_r_pad(float(zx[0]), float(zx[-1]), 0.03))
-                ax.set_xlabel("Anomalies (standard deviations)")
-                ax.set_ylabel("Frequency")
-                ax.set_title("Histogram of standardized anomalies")
-                pdf.savefig(fig)
-                plt.close(fig)
-
-            # Station's quality/singularity (clihomog.R L2753-2756)
-            fig, ax = _new_square_fig()
+            # Station's quality/singularity
+            x0, y0, x1, y1 = _BOX_STD
+            w, h = x1 - x0, y1 - y0
             rmse_fin = rmse[np.isfinite(rmse)]
             snht_fin = snht_final[np.isfinite(snht_final)]
             xmax_q = max(1.0, float(np.max(rmse_fin))) if rmse_fin.size > 0 else 1.0
             ymax_q = max(50.0, float(np.max(snht_fin))) if snht_fin.size > 0 else 50.0
-            ax.set_xlim(*_r_pad(0.0, xmax_q, 0.04))
-            ax.set_ylim(*_r_pad(0.0, ymax_q, 0.04))
-            _apply_r_grid(ax, grd_hex)
+            x_lo_q, x_hi_q = _r_pad(0.0, xmax_q, 0.04)
+            y_lo_q, y_hi_q = _r_pad(0.0, ymax_q, 0.04)
+            x_sc_q = w / max(1e-9, x_hi_q - x_lo_q)
+            y_sc_q = h / max(1e-9, y_hi_q - y_lo_q)
+            xt_q = [(x0 + (v - x_lo_q) * x_sc_q, _fmt_num(v)) for v in _r_pretty(0.0, xmax_q, n=5) if x_lo_q <= v <= x_hi_q]
+            yt_q = [(y0 + (v - y_lo_q) * y_sc_q, _fmt_num(v)) for v in _r_pretty(0.0, ymax_q, n=5) if y_lo_q <= v <= y_hi_q]
+            parts_q = [
+                _pdf_dotted_grid(x0, y0, x1, y1, [xp for xp, _ in xt_q], [yp for yp, _ in yt_q], grd_hex),
+                f"q {x0:.2f} {y0:.2f} {w:.2f} {h:.2f} re W n\n".encode("ascii"),
+            ]
             for idx_s in range(ne):
                 if np.isfinite(rmse[idx_s]) and np.isfinite(snht_final[idx_s]):
-                    ax.text(
-                        float(rmse[idx_s]),
-                        float(snht_final[idx_s]),
-                        str(idx_s + 1),
-                        color=_C4,
-                        fontsize=10.5,
-                        ha='center',
-                        va='center',
-                    )
-            ax.set_xlabel(f"RMSE{unit_suffix}")
-            ax.set_ylabel(inhtest)
-            ax.set_title("Station's quality/singularity")
-            pdf.savefig(fig)
-            plt.close(fig)
+                    px = x0 + (float(rmse[idx_s]) - x_lo_q) * x_sc_q
+                    py = y0 + (float(snht_final[idx_s]) - y_lo_q) * y_sc_q
+                    parts_q.append(pdf_text_cmd(px, py, str(idx_s + 1), 10.5, ha='center', va='center', color=_C4))
+            parts_q.append(b"Q\n")
+            parts_q.append(_pdf_box_frame(x0, y0, x1, y1))
+            parts_q.append(_pdf_x_ticks(xt_q, y0, base_pt * 0.94))
+            parts_q.append(_pdf_y_ticks(yt_q, x0, base_pt * 0.94))
+            parts_q.append(pdf_text_cmd(0.5 * (x0 + x1), 22.0, f"RMSE{unit_suffix}", base_pt, ha='center', va='baseline'))
+            parts_q.append(pdf_text_cmd(20.0, 0.5 * (y0 + y1), inhtest, base_pt, ha='center', va='center', rotate_90=True))
+            parts_q.append(pdf_text_cmd(0.5 * (x0 + x1), y1 + 26.0, "Station's quality/singularity", title_pt, bold=True, ha='center', va='center'))
+            writer.add_page_raw(b"".join(parts_q))
 
         if verb:
             print(f" PDF saved: {pdf_file}")
@@ -1391,5 +1859,5 @@ def generate_pdf(
             print(f" Error generating PDF: {exc}")
         return None
     finally:
-        for fnum in set(plt.get_fignums()) - fignums_before:
-            plt.close(fnum)
+        if own_exec and pool is not None:
+            pool.shutdown(wait=True)

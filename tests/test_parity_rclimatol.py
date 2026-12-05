@@ -630,7 +630,7 @@ def _classify_pdf_pages(pdf_path: Path):
     pymupdf = pytest.importorskip("pymupdf")
 
     def _tag(txt: str) -> str:
-        t = txt.replace("\u2212", "-")
+        t = txt.replace("\u2212", "-").replace("\u2013", "-")
         if "CLIMATOL 4.5" in t:
             return "Cover"
         if "second differences" in t:
@@ -699,10 +699,26 @@ def test_pdf_graphics_structural_and_page_parity_vs_r():
     onlyQC PDF output, and metad=True PDF structure against live R climatol 4.5-0.
     """
     from pyclimatol._world_map import _load_world_borders
+    from pyclimatol._pdf_engine import (
+        encode_filled_circles_bytes,
+        encode_polyline_bytes,
+        encode_vlines_bytes,
+        warmup_pdf_kernels,
+    )
     import warnings
 
     lon, lat, starts, bbox = _load_world_borders()
     assert bbox.shape[0] > 1000 and lon.size > 50000
+
+    # Verify Numba PDF encoders safely guard NaN, +-inf, and large out-of-viewport coords without overflow
+    warmup_pdf_kernels()
+    xs_ext = np.array([-150000.0, 100.0, 150000.0, 200.0, np.nan, np.inf, -np.inf], dtype=np.float64)
+    ys_ext = np.array([1.0, np.inf, -np.inf, np.nan, 2.0, 3.0, 4.0], dtype=np.float64)
+    vb = encode_vlines_bytes(xs_ext, ys_ext, 250.0, 10.0, 74.0, 438.0)
+    pb = encode_polyline_bytes(xs_ext, ys_ext, 74.0, 0.0, 10.0, use_log10_m5=False, collapse_horizontal=False)
+    cb = encode_filled_circles_bytes(np.full(12, -123456.7), np.full(12, 123456.7), 2.5)
+    for raw_b in (vb, pb, cb):
+        assert b"nan" not in raw_b.lower() and b"inf" not in raw_b.lower() and b"-9.2" not in raw_b
 
     with tempfile.TemporaryDirectory(prefix="pdf_r_") as d_r, \
          tempfile.TemporaryDirectory(prefix="pdf_py_") as d_py, \
@@ -715,14 +731,18 @@ def test_pdf_graphics_structural_and_page_parity_vs_r():
             shutil.copy(_find_temp_input("Temp_1961-2005.dat"), d)
             shutil.copy(_find_temp_input("Temp_1961-2005.est"), d)
 
-        # 1. Full 3-stage monthly homogenization with graphics=TRUE
+        # 1. Full 3-stage monthly homogenization with graphics=TRUE (1t vs 4t byte-exact!)
         import matplotlib.pyplot as plt
 
         orig_titleweight = plt.rcParams["axes.titleweight"]
         _run_r_script(Path(d_r), 'homogen("Temp", 1961, 2005, graphics=TRUE, verb=FALSE)')
         with warnings.catch_warnings(record=True) as wrec:
             warnings.simplefilter("always")
-            homogen("Temp", 1961, 2005, graphics=True, verb=False, logf=False, n_threads=2, working_dir=d_py)
+            homogen("Temp", 1961, 2005, graphics=True, verb=False, logf=False, n_threads=1, working_dir=d_py)
+        pdf_1t_bytes = (Path(d_py) / "Temp_1961-2005.pdf").read_bytes()
+        homogen("Temp", 1961, 2005, graphics=True, verb=False, logf=False, n_threads=4, working_dir=d_py)
+        pdf_4t_bytes = (Path(d_py) / "Temp_1961-2005.pdf").read_bytes()
+        assert pdf_1t_bytes == pdf_4t_bytes, "Native multithreaded PDF must be bit-for-bit deterministic across n_threads"
         legend_warns = [w for w in wrec if "No artists with labels found to put in legend" in str(w.message)]
         assert not legend_warns, f"Unexpected legend warning: {legend_warns}"
         assert plt.get_fignums() == [], "Leaked open matplotlib figures after generate_pdf()"

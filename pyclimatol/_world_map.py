@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import List, Tuple
 
 import numpy as np
-from matplotlib.collections import LineCollection
 
 
 _DATA_PATH = Path(__file__).resolve().parent / "data" / "world_borders.npz"
@@ -69,6 +68,8 @@ def draw_world_borders(
 
     if not segments:
         return False
+
+    from matplotlib.collections import LineCollection
 
     lc = LineCollection(segments, colors=color, linewidths=linewidth, zorder=zorder)
     ax.add_collection(lc)
